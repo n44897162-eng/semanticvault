@@ -1,0 +1,64 @@
+:root {
+  --bg: #f6f7f9; --fg: #16181d; --muted: #5f6672; --card: #ffffff; --line: #dfe3e9;
+  --accent: #2f6fed; --accent-fg: #ffffff; --warn: #b45309; --error: #b91c1c; --ok: #137a3f;
+  --radius: 12px;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg:#0f1216; --fg:#e8ebf0; --muted:#9aa3b2; --card:#151a21; --line:#252d38; --accent:#6d9bff; --accent-fg:#0b1020; }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; font: 15px/1.55 ui-sans-serif, system-ui, "Segoe UI", "Noto Sans SC", sans-serif;
+  background: var(--bg); color: var(--fg);
+}
+.topbar {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  padding: 14px 22px; border-bottom: 1px solid var(--line); background: var(--card);
+  position: sticky; top: 0; z-index: 5;
+}
+.brand { font-weight: 650; letter-spacing: 0.2px; display: flex; align-items: center; gap: 8px; }
+.logo { color: var(--accent); font-size: 20px; }
+.pill { font-size: 11px; font-weight: 600; border: 1px solid var(--line); border-radius: 999px; padding: 2px 8px; color: var(--muted); }
+.status { font-size: 13px; color: var(--muted); max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+main { max-width: 1180px; margin: 0 auto; padding: 22px; display: grid; gap: 18px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 18px 20px; }
+h2 { margin: 0 0 10px; font-size: 18px; }
+h3 { margin: 16px 0 8px; font-size: 14px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+p { margin: 8px 0; }
+.muted { color: var(--muted); }
+.small { font-size: 12px; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; background: color-mix(in srgb, var(--line) 45%, transparent); padding: 1px 5px; border-radius: 5px; }
+.grid { display: grid; gap: 14px; }
+.grid.two { grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+label { display: grid; gap: 6px; font-size: 13px; color: var(--muted); }
+textarea, input[type="search"], input[type="url"] {
+  width: 100%; border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px;
+  background: var(--bg); color: var(--fg); font: inherit;
+}
+textarea { resize: vertical; font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+button {
+  border: 1px solid var(--line); background: var(--bg); color: var(--fg); border-radius: 8px;
+  padding: 8px 13px; font: inherit; cursor: pointer;
+}
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); font-weight: 600; }
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+.row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
+.row.spread { justify-content: space-between; }
+.row.spread input[type="search"] { min-width: 280px; }
+.inline { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
+.code { font-family: ui-monospace, Menlo, monospace; font-size: 18px; letter-spacing: 4px; font-weight: 700; color: var(--accent); }
+.notice { margin-top: 12px; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); background: color-mix(in srgb, var(--warn) 12%, transparent); }
+.notice.error { border-color: var(--error); color: var(--error); }
+.summary { display: flex; gap: 18px; flex-wrap: wrap; font-size: 13px; color: var(--muted); margin: 8px 0 4px; }
+.files, .conflicts { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; max-height: 460px; overflow: auto; }
+.files li, .conflicts li { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; cursor: pointer; display: flex; justify-content: space-between; gap: 10px; }
+.files li.active { border-color: var(--accent); }
+.files .path { overflow-wrap: anywhere; }
+.files .meta { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.badge { font-size: 11px; border-radius: 999px; padding: 1px 7px; border: 1px solid var(--line); color: var(--muted); }
+.badge.local { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 50%, var(--line)); }
+.badge.remote { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 50%, var(--line)); }
+.detail { font-size: 13px; display: grid; gap: 6px; overflow-wrap: anywhere; }
+.detail dl { display: grid; grid-template-columns: 90px 1fr; gap: 4px 10px; margin: 0; }
+.detail dt { color: var(--muted); }
+.detail dd { margin: 0; }

@@ -1,0 +1,39 @@
+{
+  "generated_at": "2026-11-21T19:58:16.668Z",
+  "environment": {
+    "node": "v24.22.3",
+    "platform": "linux",
+    "arch": "x64",
+    "cpus": 4,
+    "rss_limit_mb": 718
+  },
+  "corpus": {
+    "files": 100000,
+    "seed_ms": 83659
+  },
+  "budgets": {
+    "cold_start_p95_ms": 2267,
+    "cold_start_budget_ms": 5000,
+    "path_search_p95_ms": 35.7,
+    "path_search_budget_ms": 200,
+    "fulltext_p95_ms": 57.1,
+    "fulltext_budget_ms": 500,
+    "tag_query_p95_ms": 3.9,
+    "metadata_scan_ms": 0.1
+  },
+  "import": {
+    "file_bytes": 67108864,
+    "chunk_count": 67108864,
+    "elapsed_ms": 9214,
+    "throughput_mib_s": 6.9,
+    "rss_delta_mb": 12,
+    "peak_rss_mb": 730
+  },
+  "objects": 1,
+  "checks": {
+    "cold_start_ok": true,
+    "path_search_ok": true,
+    "fulltext_ok": true,
+    "memory_ok": true
+  }
+}

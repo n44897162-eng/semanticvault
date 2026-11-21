@@ -1,0 +1,36 @@
+{
+  "name": "semanticvault",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "SemanticVault - local-first, content-addressed personal semantic data hub (P0 core)",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "test": "node --test \"tests/unit/*.test.ts\"",
+    "test:model": "node --test \"tests/model-based/*.test.ts\"",
+    "test:crash": "node --test \"tests/crash-consistency/*.test.ts\"",
+    "test:security": "node --test \"tests/security/*.test.ts\"",
+    "test:interop": "node --test \"tests/interoperability/*.test.ts\"",
+    "test:all": "bash scripts/ci.sh",
+    "typecheck": "tsc -p tsconfig.json",
+    "build:web": "node scripts/build-web.mjs",
+    "test:browser": "node scripts/browser-e2e.mjs",
+    "bench": "node scripts/bench.ts",
+    "vectors": "node scripts/gen-vectors.ts",
+    "sbom": "node scripts/sbom.mjs",
+    "relay": "node apps/relay-server/main.ts",
+    "sv": "node apps/cli/main.ts"
+  },
+  "dependencies": {
+    "@noble/ciphers": "^2.4.0",
+    "@noble/curves": "^2.4.0",
+    "@noble/hashes": "^2.4.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.9.0"
+  }
+}

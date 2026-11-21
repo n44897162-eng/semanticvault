@@ -1,0 +1,7 @@
+node_modules/
+target/
+dist/
+relay-data/
+*.log
+.sv-test/
+tmp/

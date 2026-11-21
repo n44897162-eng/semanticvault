@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <title>SemanticVault · Web</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="logo">◈</span> SemanticVault <span class="pill">只读 Web 端</span></div>
+    <div class="status" id="status">未配对</div>
+  </header>
+
+  <main>
+    <section class="card" id="pairing-card">
+      <h2>配对这台浏览器</h2>
+      <p class="muted">
+        在已解锁的设备上运行 <code>sv device invite</code> 生成邀请，把邀请 JSON 粘贴到这里；
+        本页会生成一次性配对请求，在旧设备运行 <code>sv pair grant</code> 后把授权 JSON 粘贴回来。
+        浏览器只保存设备私钥的内存副本，刷新后需要重新配对（除非你明确选择持久解锁）。
+      </p>
+      <div class="grid two">
+        <label>
+          邀请 JSON
+          <textarea id="invite-input" rows="6" spellcheck="false" placeholder='{"format_version":1,"vault_id":"vlt_…",…}'></textarea>
+        </label>
+        <label>
+          配对请求（发给旧设备）
+          <textarea id="request-output" rows="6" readonly spellcheck="false" placeholder="生成后出现在这里"></textarea>
+        </label>
+      </div>
+      <div class="row">
+        <button id="gen-request" class="primary">生成配对请求</button>
+        <span class="code" id="code-display"></span>
+        <span class="muted">短码必须在两台设备上一致才继续。</span>
+      </div>
+      <div class="grid two">
+        <label>
+          授权 JSON（来自旧设备）
+          <textarea id="grant-input" rows="6" spellcheck="false" placeholder='{"grant":{…},"enrollment":{…}}'></textarea>
+        </label>
+        <label>
+          Relay 地址（授权文件缺失时手动填写）
+          <input id="relay-input" type="url" placeholder="http://127.0.0.1:8787" />
+        </label>
+      </div>
+      <div class="row">
+        <button id="unlock" class="primary" disabled>解锁并同步</button>
+        <label class="inline"><input type="checkbox" id="persist-key" /> 在本设备记住解锁（风险自负）</label>
+      </div>
+      <div class="notice" id="notice" hidden></div>
+    </section>
+
+    <section class="card" id="vault-card" hidden>
+      <div class="row spread">
+        <h2 id="vault-title">Vault</h2>
+        <div class="row">
+          <input id="search" type="search" placeholder="搜索路径 / 标签 / 备注（全文索引在设备端）" />
+          <button id="refresh">同步元数据</button>
+          <button id="download-selected" disabled>下载选中</button>
+        </div>
+      </div>
+      <div class="summary" id="summary"></div>
+      <div class="grid two">
+        <div>
+          <h3>文件</h3>
+          <ul class="files" id="file-list"></ul>
+        </div>
+        <div>
+          <h3>详情</h3>
+          <div id="detail" class="detail muted">选择左侧文件查看版本、标签与缓存状态。</div>
+          <h3>冲突 <span id="conflict-count" class="pill"></span></h3>
+          <ul class="conflicts" id="conflict-list"></ul>
+        </div>
+      </div>
+      <p class="muted small">本页只读：不提供写入、改名或删除。内容缓存于 OPFS，且只缓存密文；密钥不出内存。</p>
+    </section>
+  </main>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

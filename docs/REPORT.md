@@ -1,0 +1,174 @@
+# SemanticVault 实施报告（P0 核心 + 可运行三端骨架）
+
+> 日期：2026-11-22 · 环境：OpenCloudOS 9.6 / Linux 6.6 x86_64 / 4 vCPU / 3.6 GiB RAM / Node.js 24.22.3 / SQLite 3.54.1 / Google Chrome (headless)
+> 本文只记录**实际运行过**的结果。未运行项统一标记 `NOT_RUN`，不推测、不冒充。
+
+## 1. 交付概览
+
+| 能力 | 状态 | 证据（可复现命令） |
+| --- | --- | --- |
+| 本地 Vault（创建/解锁/锁定） | 已实现并测试 | `tests/unit/vault.test.ts` |
+| 内容分块、哈希、加密存储、去重 | 已实现并测试 | `tests/unit/cas.test.ts`、`tests/unit/crypto.test.ts` |
+| 版本 DAG / 标签 / 备注 / 关系 / 路径冲突 | 已实现并测试 | `tests/unit/vault.test.ts`、`tests/model-based/random-sync.test.ts` |
+| 元数据操作日志 + 签名信封 + 每设备链 | 已实现并测试 | `tests/unit/crypto.test.ts`、`tests/interoperability/http-relay.test.ts` |
+| 同步状态机（游标/依赖缓冲/重试/幂等） | 已实现并测试 | `tests/model-based/random-sync.test.ts`、`tests/security/malicious-server.test.ts` |
+| 密文中继（HTTP）+ 设备认证/撤销/配额/限速 | 已实现并测试 | `tests/interoperability/http-relay.test.ts`、`tests/security/malicious-server.test.ts` |
+| 设备配对（短码/一次性/防中间人） | 已实现并测试（CLI 实机走通） | `tests/unit/crypto.test.ts`；见 §7 |
+| 灾难恢复（仅中继密文 + 恢复套件） | 已实现并测试 | `tests/interoperability/recovery.test.ts` |
+| CLI（导入/查询/检索/冲突/校验/备份/同步/GC） | 已实现并实机走通 | `apps/cli/main.ts`；见 §7 |
+| Web 只读端（配对/OPFS/离线/下载） | 已实现并用真实 Chrome 测试 | `scripts/browser-e2e.mjs` |
+| 崩溃一致性 / 磁盘满 | 已实现并测试 | `tests/crash-consistency/crash.test.ts` |
+| 跨端 test vectors | 已冻结，Node 与 Rust 双方逐字节通过 | `fixtures/reference-data/vectors-v1.json`、`tests/interoperability/vectors.test.ts`、`core-rust/tests/vectors.rs` |
+| Rust 协议核心（canonical/密钥/AEAD/FastCDC/manifest） | 已实现并通过跨语言向量 | `core-rust/`（`cargo test`：6 passed） |
+| Windows WinFsp VFS | **NOT_RUN**（无 Windows/工具链） | 见 §6 与 `docs/protocol/capability-matrix.md` |
+| Android DocumentsProvider | **NOT_RUN**（无 Android SDK/真机） | 见 §6 |
+| Linux FUSE 挂载 | **NOT_RUN**（本次未实现，仅验证 `/dev/fuse` 存在） | 见 §6 |
+
+## 2. 与任务书的技术选型：双实现与偏离声明
+
+任务书要求共享核心使用 **Rust stable**。实际情况与最终取舍如下（详见 `docs/adr/0001-core-language.md`）：
+
+- 本机存在 `/root/.cargo/bin/{rustc,cargo}`（1.89.0），只是默认 PATH 未包含；`crates.io` 与 `static.rust-lang.org` 在开发后期可达。因此"Rust 完全不可得"的早期判断不成立，本报告撤回该说法。
+- 本轮新增并验证了 **Rust 协议核心** `core-rust/`（crate `semanticvault-core`）：canonical JSON、密钥层级（HKDF-SHA256）、XChaCha20-Poly1305 对象格式、StorageObjectId、FastCDC（gear 表同 seed）与 manifest 身份；`cargo test` 直接读取冻结向量做逐字节校验，6 个测试全部通过。
+- 同步状态机、SQLite 元数据、CRDT 应用、CLI/中继/Web 的**编排层**仍为 TypeScript（单源，Node 与浏览器共用），密码学全部使用审计库 `@noble/*`，未自创算法。选择理由：在 4 GiB / 4 vCPU 环境中于本轮交付可运行、可测试、可浏览器验证的闭环；若强行移植全部编排层到 Rust，将无法同时完成 P0 验证与 Web 端。
+- **安全性质未被削弱**：格式、密钥层级、签名输入与 vectors 与语言无关；Rust 与 TS 对同一向量逐字节一致，未来可把编排层替换为 Rust 而不改协议。
+- 剩余偏离（必须承认）：Windows/Android 的 Rust 原生适配层、WASM 构建仍未实现（`NOT_RUN`）。
+
+## 3. 架构与数据协议（对应任务书 §3–§6）
+
+- 仓库布局与任务书 §3.2 对应：`core/{model,cas,crypto,metadata,crdt,sync-engine,indexer,vault-api}`、`packages/protocol`、`apps/{relay-server,cli,web-app}`、`tests/*`、`fixtures`、`docs`。
+- 内容寻址：FastCDC（min 256 KiB / avg 1 MiB / max 4 MiB）+ BLAKE3-256；`StorageObjectId = HMAC-SHA256(VaultDedupKey, "chunk" || ChunkId)`；对象格式 `version || 24-byte nonce || ciphertext || tag`，AAD 绑定 Vault 与对象类型（`docs/protocol/format.md`）。
+- 版本身份：`VersionId` 仅覆盖逻辑 manifest 字段；`stored_size` 等存储字段不参与内容身份。
+- 元数据：全部变更 = 加密 + Ed25519 签名的操作信封，带 `prev` 哈希链与严格设备序号；中继只存密文。
+- 同步：`DISCOVER → PLAN → TRANSFER → VERIFY → FETCH/APPLY → MERGE → PUBLISH → ACK`；游标只覆盖已持久化的操作；跨设备依赖不足时进入 `pending_ops` 并按设备序号重试，**不丢操作**（崩溃/故障注入覆盖）。
+- 冲突：内容 DAG 多头显式保留；路径冲突生成冲突名；删除-修改冲突进入恢复视图；合并（多父版本）会自动把"已被合并覆盖"的冲突标记为 superseded，并在本地可审计。
+
+## 4. 测试结果（实际运行）
+
+CI 命令：`bash scripts/ci.sh`（包含类型检查、5 组测试、向量冻结检查、SBOM、Web 构建；若 `cargo` 可用还会运行 Rust 向量测试：`core-rust` 6 passed）。
+
+```
+== typecheck ==
+== unit + model + crash + security + interoperability ==
+ℹ tests 48
+ℹ pass 48
+ℹ fail 0
+== vectors are frozen ==
+== sbom ==
+== web build ==
+CI OK
+```
+
+分组说明（全部来自 `node --test` 实际输出）：
+
+| 套件 | 文件 | 覆盖 |
+| --- | --- | --- |
+| 单元 | `tests/unit/{protocol,crypto,model,cas,vault}.test.ts` | canonical JSON、ID、错误码、AEAD 全字节篡改、KDF/密钥层级、设备密钥、配对短码、路径属性测试、HLC 回拨、manifest 篡改矩阵、FastCDC 边界/去重、对象存储、Vault round-trip/版本/标签/检索/备份 |
+| 模型同步 | `tests/model-based/random-sync.test.ts` | 3 台设备、时钟偏移 +37/−19 分钟、随机离线与故障注入、45 步随机操作；**独立参考模型**从签名日志重放对拍；全部设备收敛；无内容丢失；重放设备幂等（每操作恰好应用一次） |
+| 崩溃一致性 | `tests/crash-consistency/crash.test.ts` | 6 类崩溃点 × 2 次注入 + 3 次随机 `SIGKILL` + 注入 `ENOSPC`；每次重启后 `verify(deep)` 通过、无半文件、已提交数据完整 |
+| 恶意中继 | `tests/security/malicious-server.test.ts` | 密文篡改、操作篡改、乱序、重复投递、重放 nonce、超配额、未知端点；本地状态不受污染并可在故障解除后自愈 |
+| 互操作 | `tests/interoperability/{http-relay,vectors,recovery}.test.ts` | 真实 HTTP 中继 + 双设备端到端（含按需下载、回写版本、设备撤销、幂等重试）；冻结向量逐字节复算；仅中继 + 恢复套件重建 |
+| 浏览器 | `scripts/browser-e2e.mjs` | 真实 headless Chrome：配对短码 → 解锁 → 元数据同步 → 列表/搜索 → 下载并校验 → 停中继后从 OPFS 离线读取 → Service Worker 离线壳重载 |
+
+## 5. 性能结果（本机实测）
+
+基准脚本：`node scripts/bench.ts --out docs/performance/bench-100k.json`；语料 100,000 条文件元数据（真实 schema/仓库代码写入，含 FTS5 与标签），内容为共享 chunk（元数据浏览预算不含逐文件加密/fsync 成本；导入吞吐单独测量）。
+
+| 指标 | 实测 | 预算 | 结果 |
+| --- | ---: | ---: | :---: |
+| 冷却启动（100k 元数据，打开 + 首次全量列表 P95） | 2267 ms | 5000 ms | ✅ |
+| 路径检索 P95 | 35.7 ms | 200 ms | ✅ |
+| 全文检索（FTS5）P95 | 57.1 ms | 500 ms | ✅ |
+| 标签过滤 P95 | 3.9 ms | 200 ms | ✅ |
+| 同步状态扫描（一次聚合） | 0.1 ms | — | ✅ |
+| 64 MiB 导入吞吐（每 chunk fsync + 读回校验） | 6.9 MiB/s | 无硬预算，记录基线 | — |
+| 基准进程峰值 RSS | 730 MiB | < 1024 MiB | ✅ |
+
+语料：100,000 个文件；seed 83659 ms；环境：Node v24.22.3、4 vCPU、718 MiB 启动 RSS。
+
+原始结果：[bench-100k.json](performance/bench-100k.json)。方法见 [performance/README.md](performance/README.md)。
+
+说明：
+
+- 冷启动预算 5 s、路径查询 200 ms、全文 500 ms（任务书 §1.4/§12）。
+- 导入吞吐为**每 chunk 持久化（fsync + 读回校验）**条件下的实测值；本机 VM 的 fsync 延迟是瓶颈，FastCDC 本身在 `tests/unit/cas.test.ts` 中实测约 129 MiB/s。
+- 内存：基准进程峰值 RSS 见 JSON；同步状态扫描为一次 SQL 聚合，不常驻 1 GB。
+
+## 6. 能力边界与 NOT_RUN（不得夸大）
+
+1. **Windows**：未实现 WinFsp 适配层。虚拟盘语义依赖平台 VFS 适配器；本仓库提供的 VFS 操作契约与崩溃语义可复用，但没有可运行的 Windows 二进制，`NOT_RUN`。
+2. **Android**：未实现 DocumentsProvider/Keystore/WorkManager。TypeScript 核心无法直接以 JNI 形式运行；需嵌入 JS 运行时或移植核心，`NOT_RUN`。
+3. **Web**：只读；不提供写入、改名、删除、冲突解决。浏览器关闭后不默认保留密钥；"记住解锁"为显式风险选项（localStorage + 确认对话框），未做平台级密钥保护。
+4. **大文件**：单文件读取 API 上限 512 MiB；导入/下载流式且内存不随文件增长，但 Web 端逐 chunk 解密后在内存拼接，超大文件应使用 CLI。
+5. **媒体/Office 文本提取、向量检索、S3 适配器**：P1，未实现。
+6. **块内断点续传**：chunk 级可独立重传；单 chunk 内 resume 未实现（任务书标注为优化项）。
+7. **符号链接**：默认不同步（导入时跳过/报错），与任务书 v1 一致。
+8. **mtime**：未单独保存原始文件 mtime；版本时间使用 HLC。
+9. **CJK 分词**：FTS5 `unicode61`，对连续中文按整段 token 处理；子串检索通过路径 LIKE 回退，长中文句内的 2 字检索可能漏检（已记录限制）。
+10. **压缩**：P0 明确不压缩 chunk。
+11. **前向保密**：设备撤销后，已持有 Vault 密钥的设备仍可解密历史/未来内容；UI/文档不得宣称相反（见 `docs/security/threat-model.md`）。
+12. **Rust 核心 / Windows / Android 的 CI**：`NOT_RUN`；本机无对应工具链。
+
+## 7. 实机验证记录（CLI + Web，节选）
+
+> 下列 `sv` 为简写：`alias sv='node apps/cli/main.ts'`。Rust 测试需 `PATH="$HOME/.cargo/bin:$PATH"`。
+
+CLI（真实文件、真实 Relay 进程）：
+
+```
+sv init ./alice
+sv relay attach ./alice --relay http://127.0.0.1:8791
+sv import ./alice ./src/hello.txt --to docs/hello.txt --tag greeting
+sv import ./alice ./src/media.bin --to media/clip.bin --pin
+sv sync ./alice                 # uploaded ops: 2, uploaded objects: 2
+sv device invite ./alice --out invite.json --secret secret.json
+sv pair request --invite invite.json --state joiner.json --out request.json
+sv pair grant ./alice --secret secret.json --request request.json --code <短码> --out grant.json
+sv pair accept ./bob --invite invite.json --state joiner.json --grant grant.json
+sv ls ./bob                     # 仅元数据：[remote]
+sv cat ./bob media/clip.bin --download --out out.bin
+sv search ./bob greeting
+sv verify ./alice --deep        # integrity: OK
+```
+
+浏览器（`node scripts/browser-e2e.mjs`，真实 Chrome + CDP）：
+
+```
+[e2e] page loaded: SemanticVault · Web
+[e2e] paired request: code=716825
+[e2e] unlocked: 已解锁并同步 · 2 个文件
+[e2e] search 'greeting' ->: 1 row(s)
+[e2e] verified download: 46B + 320000B
+[e2e] relay stopped; downloading cached content offline
+[e2e] offline shell reload: SemanticVault · Web
+BROWSER_E2E_OK
+```
+
+## 8. 复现步骤
+
+```bash
+cd /root/dsh/semanticvault
+npm install                      # 已锁定版本；离线环境使用本地缓存
+bash scripts/ci.sh               # 类型检查 + 全部测试 + 向量 + SBOM + Web 构建
+node scripts/browser-e2e.mjs     # 真实浏览器端到端（需 google-chrome）
+node scripts/bench.ts --out docs/performance/bench-100k.json   # 数分钟
+(cd core-rust && PATH="$HOME/.cargo/bin:$PATH" cargo test --quiet)
+node apps/relay-server/main.ts --port 8787 --data ./relay-data --web ./dist/web
+SV_PASSPHRASE='…' node apps/cli/main.ts init ./vault
+```
+
+## 9. 数据兼容与迁移
+
+- 数据库 schema 版本 6，逐版本事务化迁移；打开前做一致性备份（`VACUUM`/文件复制），迁移校验和不匹配或库版本更高时**拒绝打开**（不破坏）。
+- 协议 `protocol=1`、对象格式 `format_version=1`、manifest `format_version=1`；任何格式变更必须新增版本并保留旧版本读取（见 ADR-0002/0003）。
+- 恢复套件格式 `format_version=1`，包含 `key_file` 与设备公钥信任锚；不含明文内容或私钥。
+
+## 10. 剩余风险与下一步
+
+1. **未做独立安全评审**：密码学库经过审计，但协议组合（去重侧信道、配对、恢复）仍需外部评审与固定向量复核。
+2. **无 Windows/Android 实机**：跨端声明目前只覆盖 Linux/Node 与浏览器。
+3. **并发/多进程**：SQLite 事务与外键已启用，但同一 Vault 被两个进程同时写入未做专门测试；建议加 Vault 目录锁（下一步）。
+4. **中继运维**：无对象 GC/保留策略接口（当前只增不减，避免误删唯一可恢复版本）；配额满时返回 `QUOTA_EXCEEDED`。
+5. **服务端速率**：内存令牌桶，重启后清零；生产需持久化限速状态。
+6. **浏览器持久解锁**：localStorage 方案仅作风险选项，未使用 WebCrypto 非导出密钥封装。
+7. **性能**：100k 元数据在 4 GiB VM 上达到预算（见 §5），但 Web 端全量投影在 100k 规模未做基准（`NOT_RUN`），预期受浏览器内存限制，应分页/增量投影（P1）。

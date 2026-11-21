@@ -1,0 +1,189 @@
+{
+  "format_version": 1,
+  "description": "Frozen SemanticVault v1 vectors. Byte-exact; changing any value is a format change.",
+  "canonical_json": {
+    "input": {
+      "b": [
+        true,
+        null,
+        "é"
+      ],
+      "a": 42,
+      "c": {
+        "z": 0,
+        "y": -1
+      }
+    },
+    "expected_utf8": "{\"a\":42,\"b\":[true,null,\"é\"],\"c\":{\"y\":-1,\"z\":0}}"
+  },
+  "blake3": [
+    {
+      "input_utf8": "",
+      "expected_hex": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+    },
+    {
+      "input_utf8": "abc",
+      "expected_hex": "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+    },
+    {
+      "input_utf8": "SemanticVault",
+      "expected_hex": "1febd85a77d23b60d54a623bee913164081a16f12289a149aeef8d7286182f93"
+    }
+  ],
+  "aead_xchacha20poly1305": {
+    "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "nonce_hex": "101112131415161718191a1b1c1d1e1f2021222324252627",
+    "aad_utf8": "sv1/chunk/vlt_00000000000000000000000000000001/abababababababababababababababababababababababababababababababab",
+    "plaintext_utf8": "SemanticVault frozen test vector v1\n",
+    "ciphertext_hex": "01101112131415161718191a1b1c1d1e1f202122232425262777996e973afc48b0c0e357a189b0457e60f19281d91945a092648f137951cfe78aa1cd3d5dbe40bb6aba294ac8fb040f466f915a"
+  },
+  "key_hierarchy": {
+    "master_key_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+    "content_key_hex": "823b9a3a9803457dd2d3c218de044a5ee46a0979fdc6eb5004cbea6082fc929a",
+    "dedup_key_hex": "2fa4a6b5bbd1ee73a5842e1f4abc77c29bf3a4ed79d555ba1285cba9ad2c9b30",
+    "op_key_hex": "f18cac544a729312379efdc467e737a18f0b6106d4e657782c949a2845c7f071",
+    "device_wrap_key_hex": "ba07c9ec210f8bbe36560408ab30164f7808c50065625def7b00a80366d2fb32"
+  },
+  "storage_object_id": {
+    "dedup_key_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+    "chunk_id_hex": "6b1d440ada61d0f4e4416c73bcbab3694f96875a3e5df3253075163ffe93cd4d",
+    "expected_hex": "0d86ad115f4316d978e516eda207fa86bb937e61505c54dbed867d62d47ba459"
+  },
+  "fastcdc": {
+    "chunker": {
+      "algorithm": "fastcdc",
+      "min": 1024,
+      "avg": 4096,
+      "max": 16384
+    },
+    "input_length": 200000,
+    "input_rule": "byte[i] = (i * 31 + 7) & 0xff",
+    "boundaries": [
+      16384,
+      16384,
+      16384,
+      16384,
+      16384,
+      16384,
+      16384,
+      16384,
+      16384,
+      16384,
+      16384,
+      16384,
+      3392
+    ],
+    "chunk_ids": [
+      "068b01a50d692c1311866eed3f5f3f6a4b78cddcd6e87cb43da863bccc1b93aa",
+      "068b01a50d692c1311866eed3f5f3f6a4b78cddcd6e87cb43da863bccc1b93aa",
+      "068b01a50d692c1311866eed3f5f3f6a4b78cddcd6e87cb43da863bccc1b93aa",
+      "068b01a50d692c1311866eed3f5f3f6a4b78cddcd6e87cb43da863bccc1b93aa",
+      "068b01a50d692c1311866eed3f5f3f6a4b78cddcd6e87cb43da863bccc1b93aa",
+      "068b01a50d692c1311866eed3f5f3f6a4b78cddcd6e87cb43da863bccc1b93aa",
+      "068b01a50d692c1311866eed3f5f3f6a4b78cddcd6e87cb43da863bccc1b93aa",
+      "068b01a50d692c1311866eed3f5f3f6a4b78cddcd6e87cb43da863bccc1b93aa",
+      "068b01a50d692c1311866eed3f5f3f6a4b78cddcd6e87cb43da863bccc1b93aa",
+      "068b01a50d692c1311866eed3f5f3f6a4b78cddcd6e87cb43da863bccc1b93aa",
+      "068b01a50d692c1311866eed3f5f3f6a4b78cddcd6e87cb43da863bccc1b93aa",
+      "068b01a50d692c1311866eed3f5f3f6a4b78cddcd6e87cb43da863bccc1b93aa",
+      "b6c8bb29a8bc6424c04872f7555b655e574693e13e181515ca1544c36604c702"
+    ]
+  },
+  "file_manifest": {
+    "format_version": 1,
+    "file_id": "00000000-0000-4000-8000-000000000001",
+    "parent_version_ids": [],
+    "size": 200000,
+    "content_blake3": "58cc9206ef2ad2a2a9de6f96d858146058893eecf6031ebf3ea94a1a360cd67a",
+    "chunker": {
+      "algorithm": "fastcdc",
+      "min": 1024,
+      "avg": 4096,
+      "max": 16384
+    },
+    "chunks": [
+      {
+        "ordinal": 0,
+        "chunk_id": "068b01a50d692c1311866eed3f5f3f6a4b78cddcd6e87cb43da863bccc1b93aa",
+        "plain_size": 16384,
+        "stored_size": 16425
+      },
+      {
+        "ordinal": 1,
+        "chunk_id": "068b01a50d692c1311866eed3f5f3f6a4b78cddcd6e87cb43da863bccc1b93aa",
+        "plain_size": 16384,
+        "stored_size": 16425
+      },
+      {
+        "ordinal": 2,
+        "chunk_id": "068b01a50d692c1311866eed3f5f3f6a4b78cddcd6e87cb43da863bccc1b93aa",
+        "plain_size": 16384,
+        "stored_size": 16425
+      },
+      {
+        "ordinal": 3,
+        "chunk_id": "068b01a50d692c1311866eed3f5f3f6a4b78cddcd6e87cb43da863bccc1b93aa",
+        "plain_size": 16384,
+        "stored_size": 16425
+      },
+      {
+        "ordinal": 4,
+        "chunk_id": "068b01a50d692c1311866eed3f5f3f6a4b78cddcd6e87cb43da863bccc1b93aa",
+        "plain_size": 16384,
+        "stored_size": 16425
+      },
+      {
+        "ordinal": 5,
+        "chunk_id": "068b01a50d692c1311866eed3f5f3f6a4b78cddcd6e87cb43da863bccc1b93aa",
+        "plain_size": 16384,
+        "stored_size": 16425
+      },
+      {
+        "ordinal": 6,
+        "chunk_id": "068b01a50d692c1311866eed3f5f3f6a4b78cddcd6e87cb43da863bccc1b93aa",
+        "plain_size": 16384,
+        "stored_size": 16425
+      },
+      {
+        "ordinal": 7,
+        "chunk_id": "068b01a50d692c1311866eed3f5f3f6a4b78cddcd6e87cb43da863bccc1b93aa",
+        "plain_size": 16384,
+        "stored_size": 16425
+      },
+      {
+        "ordinal": 8,
+        "chunk_id": "068b01a50d692c1311866eed3f5f3f6a4b78cddcd6e87cb43da863bccc1b93aa",
+        "plain_size": 16384,
+        "stored_size": 16425
+      },
+      {
+        "ordinal": 9,
+        "chunk_id": "068b01a50d692c1311866eed3f5f3f6a4b78cddcd6e87cb43da863bccc1b93aa",
+        "plain_size": 16384,
+        "stored_size": 16425
+      },
+      {
+        "ordinal": 10,
+        "chunk_id": "068b01a50d692c1311866eed3f5f3f6a4b78cddcd6e87cb43da863bccc1b93aa",
+        "plain_size": 16384,
+        "stored_size": 16425
+      },
+      {
+        "ordinal": 11,
+        "chunk_id": "068b01a50d692c1311866eed3f5f3f6a4b78cddcd6e87cb43da863bccc1b93aa",
+        "plain_size": 16384,
+        "stored_size": 16425
+      },
+      {
+        "ordinal": 12,
+        "chunk_id": "b6c8bb29a8bc6424c04872f7555b655e574693e13e181515ca1544c36604c702",
+        "plain_size": 3392,
+        "stored_size": 3433
+      }
+    ],
+    "content_type": "text/plain",
+    "created_by": "dev_00000000000000000000000000000000",
+    "version_id": "bf11ccd56597a611ed1fc23d8e1fd7b80ee0e10f3df4b093e2e2dca9430b1154",
+    "format_digest": "6f8eb6fbe7c34e44f984d807094963e84218f5f2183c54995cd0408f07ee8b63"
+  }
+}

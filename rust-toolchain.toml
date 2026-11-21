@@ -1,0 +1,6 @@
+# This project's reference implementation targets Rust stable (see docs/adr/0001-core-language.md).
+# The checked-in toolchain pin is kept for the native ports (Windows service, Android JNI, relay).
+[toolchain]
+channel = "1.89.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
