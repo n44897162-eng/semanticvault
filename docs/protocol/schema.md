@@ -29,7 +29,7 @@
 
 ## 1. 迁移与元信息
 
-迁移序列（v1–v6）：`initial`、`directories-and-selection`、`object-upload-tracking`、`pending-op-diagnostics`、`fts-rowid-map`（+ `conflicts_by_file`/`files_by_deleted` 索引）、`current-version-column`（`files.current_version_id` + 回填 + `files_current_version` 索引）。
+迁移序列（v1–v7）：`initial`、`directories-and-selection`、`object-upload-tracking`、`pending-op-diagnostics`、`fts-rowid-map`（+ `conflicts_by_file`/`files_by_deleted` 索引）、`current-version-column`（`files.current_version_id` + 回填 + `files_current_version` 索引）、`trigram-fulltext`（重建 `search_index` 为 trigram、新增 `search_docs`、重建 `search_index_map`）。
 
 ### `schema_migrations`
 
