@@ -22,7 +22,7 @@
 ## 1. 启动与停止
 
 ```bash
-cd <repo>
+cd semanticvault
 
 # 前台启动（默认 127.0.0.1:8787，数据目录 ./relay-data）
 node apps/relay-server/main.ts --port 8787 --host 127.0.0.1 --data ./relay-data
@@ -217,7 +217,7 @@ Description=SemanticVault relay
 After=network.target
 
 [Service]
-WorkingDirectory=<repo>
+WorkingDirectory=/opt/semanticvault   # 改成你的部署路径
 ExecStart=/usr/bin/node apps/relay-server/main.ts --port 8787 --data /var/lib/semanticvault-relay
 Restart=on-failure
 RestartSec=2

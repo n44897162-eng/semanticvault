@@ -58,7 +58,7 @@ ls -la /tmp/sv-restored 2>/dev/null || true
 ### 2.2 执行（已实测）
 
 ```bash
-cd <repo>
+cd semanticvault
 node apps/cli/main.ts backup /tmp/sv-demo /tmp/sv-backup
 node apps/cli/main.ts restore-backup /tmp/sv-backup /tmp/sv-restored
 ```

@@ -22,7 +22,7 @@
 在仓库根目录执行（依赖从本地 `node_modules` 解析）：
 
 ```bash
-cd <repo>
+cd semanticvault
 node --input-type=module -e '
 import { argon2id } from "@noble/hashes/argon2.js";
 import { performance } from "node:perf_hooks";
