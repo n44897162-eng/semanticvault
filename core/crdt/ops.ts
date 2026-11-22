@@ -40,7 +40,7 @@ export type VaultOp =
   | { kind: "path.register"; file_id: string; path: string }
   | { kind: "path.remove"; file_id: string; path: string }
   | { kind: "file.delete"; file_id: string; reason: string }
-  | { kind: "file.restore"; file_id: string }
+  | { kind: "file.restore"; file_id: string; path?: string }
   | { kind: "version.select"; file_id: string; version_id: string }
   | { kind: "tag.add"; file_id: string; tag: string }
   | { kind: "tag.remove"; file_id: string; tag: string; observed: readonly string[] }
@@ -174,8 +174,12 @@ export function validateOpData(kind: string, data: unknown): VaultOp {
       return { kind: "file.delete", file_id: requireFileId(d.file_id), reason: requireString(d.reason, "reason", 200) };
     }
     case "file.restore": {
-      closed(["file_id"]);
-      return { kind: "file.restore", file_id: requireFileId(d.file_id) };
+      closed(["file_id", "path"]);
+      return {
+        kind: "file.restore",
+        file_id: requireFileId(d.file_id),
+        ...(d.path === undefined ? {} : { path: formatPathForOp(d.path) }),
+      };
     }
     case "version.select": {
       closed(["file_id", "version_id"]);

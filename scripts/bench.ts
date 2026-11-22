@@ -87,6 +87,9 @@ try {
   const reopenStart = performance.now();
   const cold = await Vault.open({ dir, passphrase: PASSPHRASE });
   const openMs = performance.now() - reopenStart;
+  const dbBytes = fs.statSync(path.join(dir, "metadata.sqlite")).size;
+  const walPath = path.join(dir, "metadata.sqlite-wal");
+  const walBytes = fs.existsSync(walPath) ? fs.statSync(walPath).size : 0;
   const listSamples: number[] = [];
   for (let i = 0; i < 10; i++) {
     const t = performance.now();
@@ -149,6 +152,10 @@ try {
     corpus: { files: FILE_COUNT, seed_ms: Math.round(seedMs) },
     budgets: {
       cold_start_p95_ms: Math.round(openMs + listP95),
+      open_ms: Math.round(openMs),
+      list_p95_ms: Math.round(listP95),
+      db_bytes: dbBytes,
+      wal_bytes: walBytes,
       cold_start_budget_ms: 5000,
       path_search_p95_ms: Number(pathP95.toFixed(1)),
       path_search_budget_ms: 200,

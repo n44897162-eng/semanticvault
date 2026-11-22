@@ -155,3 +155,41 @@ test("http relay: revoked device cannot write, idempotent append, quota limits",
     await server.close();
   }
 });
+
+test("http relay: an offline revocation is propagated on the next sync", async () => {
+  const { server, url } = await startRelay();
+  try {
+    const owner = await Vault.create({ dir: makeTmpDir("sv-rev2-"), passphrase: PASSPHRASE, deviceName: "owner", kdf: TEST_KDF, chunker: TEST_CHUNKER });
+    const ownerClient = new HttpRelayClient({ baseUrl: url, vaultId: owner.vaultId, deviceId: owner.deviceId, privateKey: owner.device.privateKey });
+    await ownerClient.createVault(Buffer.from(owner.device.publicKey).toString("base64url"), "owner");
+    const peer = await Vault.createJoined({
+      dir: makeTmpDir("sv-rev2-peer-"), passphrase: PASSPHRASE, vaultId: owner.vaultId, masterKey: owner.keys.masterKey,
+      deviceName: "peer", kdf: TEST_KDF, chunker: TEST_CHUNKER,
+      trustedPeer: { deviceId: owner.deviceId, publicKeyHex: Buffer.from(owner.device.publicKey).toString("hex"), name: "owner" },
+    });
+    const peerClient = new HttpRelayClient({ baseUrl: url, vaultId: owner.vaultId, deviceId: peer.deviceId, privateKey: peer.device.privateKey });
+    await owner.enrollDevice(peer.deviceId, Buffer.from(peer.device.publicKey).toString("hex"), "peer");
+    await peerClient.enrollDevice(createEnrollment({
+      vaultId: owner.vaultId, authorizerDeviceId: owner.deviceId, authorizerPrivateKey: owner.device.privateKey,
+      deviceId: peer.deviceId, publicKey: peer.device.publicKey, name: "peer",
+    }));
+    const ownerEngine = new SyncEngine(owner, ownerClient);
+    const peerEngine = new SyncEngine(peer, peerClient);
+    await ownerEngine.runOnce();
+    await peerEngine.runOnce();
+    // Revoke locally while "offline" (no relay call), then sync.
+    await owner.revokeDevice(peer.deviceId);
+    const report = await ownerEngine.runOnce();
+    assert.equal(report.ok, true, JSON.stringify(report.issues));
+    const source = path.join(makeTmpDir("sv-rev2-src-"), "x.txt");
+    fs.writeFileSync(source, "after revoke");
+    await peer.importFile(source, { path: "peer.txt" });
+    const blocked = await peerEngine.runOnce();
+    assert.equal(blocked.ok, false);
+    assert.ok(blocked.issues.some((issue) => issue.code === "DEVICE_REVOKED"), JSON.stringify(blocked.issues));
+    await owner.lock();
+    await peer.lock();
+  } finally {
+    await server.close();
+  }
+});

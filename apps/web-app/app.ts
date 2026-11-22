@@ -46,6 +46,7 @@ const $ = <T extends HTMLElement>(id: string): T => {
 let session: Session | null = null;
 let selected: string | null = null;
 let lastEntries: ProjectedEntry[] = [];
+let broadcast: BroadcastChannel | null = null;
 
 function setStatus(text: string, kind: "info" | "error" = "info"): void {
   const status = $("status");
@@ -172,6 +173,16 @@ async function startSession(init: {
       }
     }
   }
+  // Replay cached signed envelopes first: a persisted unlock must show the last
+  // known view even when the relay is unreachable.
+  const cached = await loadEnvelopes(init.vaultId).catch(() => []);
+  for (const item of cached) {
+    try {
+      projection.applyEnvelope(item.envelope as never);
+    } catch {
+      /* a corrupt cache entry is skipped; the network refresh will repair it */
+    }
+  }
   await pullOps();
   await refreshCacheState();
   render();
@@ -197,6 +208,7 @@ async function pullOps(): Promise<void> {
       if (batch.envelopes.length < 200) break;
     }
     setStatus(`已同步元数据 · 操作 ${projection.stats().ops} · 待处理 ${projection.stats().deferred}`);
+    broadcast?.postMessage("refreshed");
     if (deferred > 0) notice(`${deferred} 个操作依赖尚未到达，稍后会自动重试。`);
     void applied;
   } catch (error) {
@@ -469,6 +481,9 @@ function wire(): void {
         return;
       }
       localStorage.setItem("sv-persist", "1");
+      // Save the current session immediately: a user who enables this expects a
+      // reload (even offline) to reopen the vault.
+      persistSession();
     } else {
       localStorage.removeItem("sv-persist");
       localStorage.removeItem("sv-session");
@@ -483,11 +498,11 @@ function wire(): void {
   // Multi-tab coordination: another tab refreshing shows a hint instead of
   // silently diverging views.
   if ("BroadcastChannel" in window) {
-    const channel = new BroadcastChannel("semanticvault");
-    channel.addEventListener("message", (event) => {
+    broadcast = new BroadcastChannel("semanticvault");
+    broadcast.addEventListener("message", (event) => {
       if (event.data === "refreshed") setStatus("另一个标签页刚刚同步了元数据，可点击“同步元数据”刷新本页。");
     });
-    window.addEventListener("beforeunload", () => channel.close());
+    window.addEventListener("beforeunload", () => broadcast?.close());
   }
   // Programmatic API used by the automated browser test and by embedders.
   (window as unknown as { SV: unknown }).SV = {

@@ -188,6 +188,19 @@ async function main() {
     if (!binBytes.equals(Buffer.from(binPayload))) throw new Error("downloaded binary content mismatch");
     log("verified download", `${textBytes.length}B + ${binBytes.length}B`);
 
+    // Enable persisted unlock (explicit opt-in) so the offline reload can be
+    // tested; the app asks for confirmation, which we auto-accept in this test.
+    await cdp.evaluate(`(() => {
+      window.confirm = () => true;
+      const box = document.getElementById('persist-key');
+      box.checked = true;
+      box.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    })()`);
+    const persisted = await cdp.evaluate("localStorage.getItem('sv-persist')");
+    if (persisted !== "1") throw new Error("persisted unlock was not enabled");
+    log("persisted unlock", "enabled");
+
     // Offline: stop the relay, the already-cached content must still verify and
     // decrypt from OPFS, and the UI must keep the metadata view.
     await relay.close();
@@ -201,13 +214,19 @@ async function main() {
     const offlineStatus = await cdp.evaluate("SV.status()");
     log("offline status", offlineStatus);
 
-    // Reload with the relay down: the service worker must still serve the shell.
+    // Reload with the relay down: the service worker serves the shell and the
+    // persisted session must replay cached envelopes into the offline view.
     await cdp.send("Page.enable");
     await cdp.send("Page.reload", { ignoreCache: false });
     await waitFor(async () => cdp.evaluate("document.readyState === 'complete'"), 15_000, "reload");
     const title = await cdp.evaluate("document.title");
     if (!title.includes("SemanticVault")) throw new Error(`shell did not load after reload: ${title}`);
-    log("offline shell reload", title);
+    await waitFor(async () => (await cdp.evaluate("SV.list().length")) === 2, 20_000, "offline persisted list");
+    const offlineEntries = await cdp.evaluate("SV.list()");
+    if (!offlineEntries.some((entry) => entry.path === "docs/note.md")) throw new Error("persisted offline view lost entries");
+    const offlineReloadBytes = await decode(media.fileId);
+    if (!offlineReloadBytes.equals(Buffer.from(binPayload))) throw new Error("offline reload download mismatch");
+    log("offline persisted reload", `${offlineEntries.length} entries, content verified`);
 
     socket.close();
     process.stdout.write("BROWSER_E2E_OK\n");

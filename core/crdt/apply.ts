@@ -226,6 +226,31 @@ export function applyOperation(ctx: ApplyContext, input: ApplyInput): ApplyResul
     case "file.restore": {
       requireFile(repo, op.file_id);
       repo.clearDeleted(op.file_id);
+      if (op.path !== undefined) {
+        // Restoring a deleted file must make it reachable again: re-register a
+        // path under a synthetic, auditable op id.
+        repo.insertPathOp({
+          opId: `${opId}#restore`,
+          kind: "register",
+          fileId: op.file_id,
+          path: op.path,
+          hlc: hlcText,
+          deviceId,
+          seq,
+          recordedAt: ctx.now,
+        });
+        detectPathConflict(repo, pathKey(op.path), hlcText);
+        autoClosePathConflicts(repo, pathKey(op.path), hlcText);
+        effects.push("path.restored");
+      }
+      // Restoring the file is the explicit resolution of a delete/modify
+      // conflict: close those rows deterministically so they do not linger.
+      for (const row of repo.db.all<{ id: string }>(
+        "SELECT id FROM conflicts WHERE file_id = ? AND kind = 'delete_modify' AND resolved_hlc IS NULL",
+        op.file_id,
+      )) {
+        repo.resolveConflict(row.id, "restored", hlcText);
+      }
       const head = repo.headIds(op.file_id)[0];
       if (head) repo.queueIndexJob(op.file_id, head, ctx.now);
       effects.push("file.restored");

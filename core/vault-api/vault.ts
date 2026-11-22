@@ -16,7 +16,7 @@ import {
 } from "../protocol/ids-shim.ts";
 import { DEFAULT_CHUNKER, buildManifest, validateManifest, type ChunkerParams, type FileManifest } from "../model/manifest.ts";
 import { compareHlc, decodeHlc, encodeHlc, hlcNow, maxHlc, type Hlc } from "../model/hlc.ts";
-import { conflictPath, basename as pathBasename, dirname as pathDirname, joinPath, normalizeVaultPath, pathKey } from "../model/path.ts";
+import { conflictPath, basename as pathBasename, dirname as pathDirname, isInside, joinPath, normalizeVaultPath, pathKey } from "../model/path.ts";
 import { VaultDb } from "../metadata/db.ts";
 import { Repo, type FileRow, type VersionRow } from "../metadata/repo.ts";
 import { ObjectStore } from "../cas/objects.ts";
@@ -98,6 +98,8 @@ export interface FileEntry {
   readonly deleted: boolean;
   readonly hasConflict: boolean;
   readonly createdHlc: string;
+  /** HLC of the visible version (used for modified-time filters). */
+  readonly modifiedHlc: string;
 }
 
 export interface SearchQuery {
@@ -472,18 +474,58 @@ export class Vault {
   }
 
   // ------------------------------------------------------------------ files
+  private isActiveDirectory(key: string): boolean {
+    return this.repository.db.get("SELECT 1 AS x FROM directories WHERE path_key = ? AND deleted_hlc IS NULL", key) !== undefined;
+  }
+
+  /** True when a file occupies this exact path or any ancestor of it. */
+  private fileOccupiesKeyOrAncestor(key: string): boolean {
+    const parts = key.split("/");
+    for (let index = 1; index <= parts.length; index++) {
+      const prefix = parts.slice(0, index).join("/");
+      if (this.repository.activeRegistrations(prefix).length > 0) return true;
+    }
+    return false;
+  }
+
+  /** True when an active path exists underneath this key (so the key is a directory). */
+  private hasDescendantPaths(key: string): boolean {
+    return this.repository.db.get<{ x: number }>("SELECT 1 AS x FROM active_paths WHERE path_key LIKE ? LIMIT 1", `${key}/%`) !== undefined;
+  }
+
+  private assertNamespaceAvailable(target: string, fileId: string): void {
+    const key = pathKey(target);
+    const ancestors = key.split("/");
+    for (let index = 1; index < ancestors.length; index++) {
+      const ancestorKey = ancestors.slice(0, index).join("/");
+      const occupant = this.repository.activeRegistrations(ancestorKey).filter((registration) => registration.fileId !== fileId);
+      if (occupant.length > 0) {
+        throw new SvError("NAME_CONFLICT", `a file already occupies an ancestor of ${JSON.stringify(target)}`, {
+          hint: "文件与目录不能嵌套冲突；重命名/删除占用该路径的文件。",
+        });
+      }
+    }
+  }
+
   private resolveFreePath(target: string, fileId: string, autoRename: boolean): string {
+    this.assertNamespaceAvailable(target, fileId);
     const key = pathKey(target);
     const existing = this.repository.activeRegistrations(key).filter((r) => r.fileId !== fileId);
-    if (existing.length === 0) return target;
+    const isDirectory = this.isActiveDirectory(key) || this.hasDescendantPaths(key);
+    if (existing.length === 0 && !isDirectory) return target;
     if (!autoRename) {
-      throw new SvError("NAME_CONFLICT", `path ${JSON.stringify(target)} is already used by another file`, {
-        details: { path: target },
-      });
+      throw new SvError(
+        "NAME_CONFLICT",
+        isDirectory
+          ? `path ${JSON.stringify(target)} is an existing directory`
+          : `path ${JSON.stringify(target)} is already used by another file`,
+        { hint: isDirectory ? "换一个文件路径，或先删除/移动同名目录。" : undefined, details: { path: target } },
+      );
     }
     for (let attempt = 0; attempt < 1000; attempt++) {
       const candidate = conflictPath(target, this.device.deviceId, attempt);
-      if (this.repository.activeRegistrations(pathKey(candidate)).length === 0) return candidate;
+      const candidateKey = pathKey(candidate);
+      if (this.repository.activeRegistrations(candidateKey).length === 0 && !this.isActiveDirectory(candidateKey) && !this.hasDescendantPaths(candidateKey)) return candidate;
     }
     throw new SvError("NAME_CONFLICT", "could not find a free conflict path");
   }
@@ -599,6 +641,17 @@ export class Vault {
 
   async ensureDirectory(target: string): Promise<void> {
     const normalized = normalizeVaultPath(target);
+    if (this.fileOccupiesKeyOrAncestor(pathKey(normalized))) {
+      throw new SvError("NAME_CONFLICT", `path ${JSON.stringify(normalized)} is inside an existing file`, {
+        hint: "目录不能位于文件路径之下；先移动占用该路径的文件。",
+      });
+    }
+    const occupied = this.repository.activeRegistrations(pathKey(normalized));
+    if (occupied.length > 0) {
+      throw new SvError("NAME_CONFLICT", `path ${JSON.stringify(normalized)} is already used by a file`, {
+        hint: "目录与文件不能共用同一个路径；先移动该文件。",
+      });
+    }
     const parts = normalized.split("/");
     for (let i = 1; i <= parts.length; i++) {
       const prefix = parts.slice(0, i).join("/");
@@ -663,6 +716,11 @@ export class Vault {
     const from = normalizeVaultPath(fromPath);
     const to = normalizeVaultPath(toPath);
     if (pathKey(from) === pathKey(to)) return;
+    if (isInside(from, to)) {
+      throw new SvError("UNSUPPORTED_OPERATION", "cannot move a file into its own path", {
+        hint: "目标路径位于源文件之下；请选择另一个目录。",
+      });
+    }
     const entry = this.entryByPath(from);
     if (!entry) throw new SvError("NOT_FOUND", `no file at ${JSON.stringify(from)}`);
     this.resolveFreePath(to, entry.fileId, false);
@@ -739,8 +797,51 @@ export class Vault {
     return { fileId: entry.fileId };
   }
 
-  async restore(fileId: string): Promise<void> {
-    this.commitOp({ kind: "file.restore", file_id: fileId });
+  /**
+   * Restores a deleted file.  When a path is given it is re-registered; without
+   * one the most recent historical path is used so the file becomes reachable
+   * again instead of being an invisible tombstone.
+   */
+  restore(fileId: string, restorePath?: string): void {
+    const file = this.repository.getFile(fileId);
+    if (!file) throw new SvError("NOT_FOUND", `file ${fileId} does not exist`);
+    let target = restorePath;
+    if (target === undefined) {
+      const row = this.repository.db.get<{ path: string }>(
+        "SELECT path FROM path_ops WHERE file_id = ? AND kind = 'register' ORDER BY hlc DESC, op_id DESC LIMIT 1",
+        fileId,
+      );
+      target = row?.path;
+    }
+    const normalized = target === undefined ? undefined : normalizeVaultPath(target);
+    if (normalized !== undefined) {
+      const occupied = this.repository.activeRegistrations(pathKey(normalized)).some((registration) => registration.fileId !== fileId);
+      if (occupied) {
+        throw new SvError("NAME_CONFLICT", `path ${JSON.stringify(normalized)} is used by another file`, {
+          hint: "换一个路径恢复，或先移动占用该路径的文件。",
+        });
+      }
+    }
+    this.commitOp({ kind: "file.restore", file_id: fileId, ...(normalized === undefined ? {} : { path: normalized }) });
+  }
+
+  /** Resolves a file id, an active path, or a recently deleted path. */
+  resolveFileIdForRestore(fileIdOrPath: string): string {
+    if (this.repository.getFile(fileIdOrPath)) return fileIdOrPath;
+    let key: string;
+    try {
+      key = pathKey(fileIdOrPath);
+    } catch {
+      throw new SvError("NOT_FOUND", `no file or path ${JSON.stringify(fileIdOrPath)}`);
+    }
+    const active = this.repository.activeRegistrations(key)[0];
+    if (active) return active.fileId;
+    const historical = this.repository.db.get<{ file_id: string }>(
+      "SELECT file_id FROM path_ops WHERE path_key = ? AND kind = 'register' ORDER BY hlc DESC, op_id DESC LIMIT 1",
+      key,
+    );
+    if (historical) return historical.file_id;
+    throw new SvError("NOT_FOUND", `no file or path ${JSON.stringify(fileIdOrPath)}`);
   }
 
   // ------------------------------------------------------------------ reads
@@ -889,7 +990,7 @@ export class Vault {
       LEFT JOIN chunk_locations l ON l.chunk_id = vc.chunk_id AND l.device_id = ?
       GROUP BY vc.version_id
     )
-    SELECT f.file_id, f.current_version_id AS version_id, v.size, v.content_blake3,
+    SELECT f.file_id, f.current_version_id AS version_id, v.size, v.content_blake3, v.created_hlc AS version_hlc,
            f.content_type, f.created_hlc, f.deleted_hlc, r.path,
            t.tag_list, COALESCE(st.total, 0) AS total_chunks, COALESCE(st.present, 0) AS present_chunks,
            COALESCE(st.pinned, 0) AS pinned_chunks, COALESCE(ca.n, 0) AS open_conflicts
@@ -904,6 +1005,7 @@ export class Vault {
     file_id: string; version_id: string | null; size: number | null; content_type: string;
     content_blake3: string | null; created_hlc: string; deleted_hlc: string | null; path: string | null;
     tag_list: string | null; total_chunks: number; present_chunks: number; pinned_chunks: number; open_conflicts: number;
+    version_hlc: string | null;
   }): FileEntry {
     const total = Number(row.total_chunks);
     const present = Number(row.present_chunks);
@@ -921,6 +1023,7 @@ export class Vault {
       deleted: row.deleted_hlc !== null,
       hasConflict: Number(row.open_conflicts) > 0,
       createdHlc: row.created_hlc,
+      modifiedHlc: row.version_hlc ?? row.created_hlc,
     };
   }
 
@@ -944,7 +1047,14 @@ export class Vault {
       limit,
       offset,
     );
-    return rows.map((row) => this.entryFromRow(row));
+    const entries = rows.map((row) => this.entryFromRow(row));
+    // The window function only yields the winner of a contested path; losers
+    // get their deterministic conflict name here (rare, so the fallback is cheap).
+    return entries.map((entry) => {
+      if (entry.path !== null) return entry;
+      const resolved = this.repository.displayPathFor(entry.fileId);
+      return resolved === null ? entry : { ...entry, path: resolved };
+    });
   }
 
   /**
@@ -972,13 +1082,14 @@ export class Vault {
       file_id: string; version_id: string | null; size: number | null; content_type: string;
       content_blake3: string | null; created_hlc: string; deleted_hlc: string | null;
       tag_list: string | null; total_chunks: number; present_chunks: number; pinned_chunks: number; open_conflicts: number;
+      version_hlc: string | null;
     };
     const entries = new Map<string, FileEntry>();
     for (let start = 0; start < fileIds.length; start += 400) {
       const chunk = fileIds.slice(start, start + 400);
       const placeholders = chunk.map(() => "?").join(",");
       const rows = this.repository.db.all<TargetRow>(
-        `SELECT f.file_id, f.current_version_id AS version_id, v.size, v.content_blake3,
+        `SELECT f.file_id, f.current_version_id AS version_id, v.size, v.content_blake3, v.created_hlc AS version_hlc,
                 f.content_type, f.created_hlc, f.deleted_hlc,
                 (SELECT GROUP_CONCAT(t.tag, char(31)) FROM tags t WHERE t.file_id = f.file_id) AS tag_list,
                 (SELECT COUNT(*) FROM version_chunks vc WHERE vc.version_id = f.current_version_id) AS total_chunks,
@@ -1013,6 +1124,7 @@ export class Vault {
           deleted: row.deleted_hlc !== null,
           hasConflict: Number(row.open_conflicts) > 0,
           createdHlc: row.created_hlc,
+          modifiedHlc: row.version_hlc ?? row.created_hlc,
         });
       }
       const pathRows = this.repository.db.all<{
@@ -1050,6 +1162,9 @@ export class Vault {
 
   listDirectory(targetPath: string): { directories: string[]; files: FileEntry[] } {
     const normalized = targetPath === "" ? "" : normalizeVaultPath(targetPath);
+    if (normalized !== "" && this.entryByPath(normalized) !== null) {
+      throw new SvError("UNSUPPORTED_OPERATION", `${JSON.stringify(normalized)} is a file, not a directory`);
+    }
     const prefix = normalized === "" ? "" : `${normalized}/`;
     const directories = new Set<string>();
     const dirRows = this.repository.db.all<{ path: string }>(
@@ -1085,17 +1200,17 @@ export class Vault {
     const hits = new Map<string, { snippet: string | null; rank: number }>();
     const text = query.text?.trim();
     if (text && text.length > 0) {
-      const ftsQuery = text
-        .split(/\s+/u)
-        .filter((term) => term.length > 0)
-        .map((term) => `"${term.replaceAll('"', '""')}"`)
-        .join(" ");
-      try {
-        for (const row of this.repository.searchFts(ftsQuery, 200)) {
-          hits.set(row.file_id, { snippet: row.snippet ?? null, rank: Number(row.rank) });
+      const terms = text.split(/\s+/u).filter((term) => term.length > 0);
+      const longTerms = terms.filter((term) => [...term].length >= 3);
+      if (longTerms.length > 0) {
+        const ftsQuery = longTerms.map((term) => `"${term.replaceAll('"', '""')}"`).join(" ");
+        try {
+          for (const row of this.repository.searchFts(ftsQuery, 200)) {
+            hits.set(row.file_id, { snippet: row.snippet ?? null, rank: Number(row.rank) });
+          }
+        } catch {
+          /* e.g. a phrase shorter than a trigram: the LIKE fallback covers it */
         }
-      } catch {
-        /* an unparsable FTS query simply contributes no body hits */
       }
       for (const row of this.repository.searchPathLike(text, 200)) {
         if (!hits.has(row.file_id)) hits.set(row.file_id, { snippet: null, rank: 1e9 });
@@ -1103,6 +1218,14 @@ export class Vault {
       const tagLike = text.normalize("NFC").toLowerCase();
       for (const row of this.repository.db.all<{ file_id: string }>("SELECT DISTINCT file_id FROM tags WHERE lower(tag) = ? OR lower(tag) LIKE ?", tagLike, `%${tagLike.replaceAll("%", "\\%").replaceAll("_", "\\_")}%`)) {
         if (!hits.has(row.file_id)) hits.set(row.file_id, { snippet: null, rank: 1e9 });
+      }
+      // Trigram cannot match one- or two-character terms; fall back to a bounded
+      // substring scan over the shadow table when any term is short or no FTS
+      // hit was found at all.
+      if (hits.size === 0 || terms.some((term) => [...term].length < 3)) {
+        for (const row of this.repository.searchDocsLikeAll(terms, 200)) {
+          if (!hits.has(row.file_id)) hits.set(row.file_id, { snippet: row.snippet, rank: 1e8 });
+        }
       }
     }
     let candidates: FileEntry[];
@@ -1131,7 +1254,7 @@ export class Vault {
       if (query.contentType && entry.contentType !== query.contentType) continue;
       if (query.minSize !== undefined && entry.size < query.minSize) continue;
       if (query.maxSize !== undefined && entry.size > query.maxSize) continue;
-      const wall = decodeHlc(entry.createdHlc).wall;
+      const wall = decodeHlc(entry.modifiedHlc).wall;
       if (query.modifiedAfter !== undefined && wall < query.modifiedAfter) continue;
       if (query.modifiedBefore !== undefined && wall > query.modifiedBefore) continue;
       if (query.hasConflict === true && !entry.hasConflict) continue;
@@ -1201,6 +1324,10 @@ export class Vault {
         for (const registration of dropRegistrations) this.commitOp({ kind: "path.remove", file_id: dropFile, path: registration.path });
         if (resolution === "keep_b") this.commitOp({ kind: "path.register", file_id: keepFile, path: conflictPathValue });
         if (resolution === "keep_both") {
+          // The loser moves to a deterministic conflict name, which must free the
+          // original path for the winner (otherwise the conflict re-appears).
+          const loserRegistrations = this.repository.pathsOfFile(loser).filter((r) => pathKey(r.path) === pathKey(conflictPathValue));
+          for (const registration of loserRegistrations) this.commitOp({ kind: "path.remove", file_id: loser, path: registration.path });
           let candidate = conflictPath(conflictPathValue, this.device.deviceId);
           for (let attempt = 1; this.repository.activeRegistrations(pathKey(candidate)).length > 0 && attempt < 100; attempt++) {
             candidate = conflictPath(conflictPathValue, this.device.deviceId, attempt);
@@ -1227,6 +1354,34 @@ export class Vault {
   }
 
   // --------------------------------------------------------------- indexing
+  /** Rebuilds the whole derived full-text index; safe to run at any time. */
+  async rebuildSearchIndex(): Promise<{ queued: number; processed: number }> {
+    this.assertUnlocked();
+    let queued = 0;
+    this.database.tx(() => {
+      this.repository.db.run("DELETE FROM search_index");
+      this.repository.db.run("DELETE FROM search_index_map");
+      this.repository.db.run("DELETE FROM search_docs");
+      this.repository.db.run("DELETE FROM index_jobs");
+      const files = this.repository.db.all<{ file_id: string }>("SELECT file_id FROM files WHERE deleted_hlc IS NULL");
+      for (const file of files) {
+        const versionId = this.visibleVersionId(file.file_id);
+        if (!versionId) continue;
+        this.repository.queueIndexJob(file.file_id, versionId, this.clock());
+        queued++;
+      }
+    });
+    let processed = 0;
+    for (;;) {
+      const jobs = this.repository.pendingIndexJobs(200);
+      if (jobs.length === 0) break;
+      const batch = await this.processIndexJobs(200);
+      processed += batch;
+      if (batch === 0) break;
+    }
+    return { queued, processed };
+  }
+
   async processIndexJobs(limit = 200): Promise<number> {
     let processed = 0;
     while (processed < limit) {

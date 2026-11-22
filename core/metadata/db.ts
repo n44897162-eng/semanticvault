@@ -56,6 +56,10 @@ export class VaultDb {
     this.db.exec("PRAGMA journal_mode = WAL");
     this.db.exec("PRAGMA wal_autocheckpoint = 1000");
     this.db.exec("PRAGMA temp_store = MEMORY");
+    // Metadata browsing touches several tables repeatedly; a 32 MiB page cache
+    // and a read-only mmap keep 100k-file listings off the disk hot path.
+    this.db.exec("PRAGMA cache_size = -32768");
+    this.db.exec("PRAGMA mmap_size = 268435456");
   }
 
   private migrate(backupDir: string | undefined, now: () => number): void {

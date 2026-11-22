@@ -62,9 +62,8 @@ test("browser projection matches the SQLite materialized view", async () => {
     assert.deepEqual(other!.tags, [...entry.tags].sort(), `tags mismatch for ${entry.path}`);
     assert.equal(other!.deleted, entry.deleted, `deleted flag mismatch for ${entry.path}`);
     assert.equal(other!.versionCount, a.versions(entry.fileId).length, `version count mismatch for ${entry.path}`);
-    // Concurrent path conflicts are intentionally displayed differently; all
-    // uncontested paths must match exactly.
-    if (!entry.hasConflict) assert.equal(other!.path, entry.path, `path mismatch for ${entry.fileId}`);
+    // The projection must agree on the deterministic conflict names too.
+    assert.equal(other!.path, entry.path, `path mismatch for ${entry.fileId}`);
   }
   const stats = projection.stats();
   assert.equal(stats.ops, envelopes.length);

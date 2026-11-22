@@ -42,7 +42,7 @@
 | B3 | 跨 Vault 去重 | **不支持（设计选择）** | 不同 Vault 的 `DedupKey` 不同，`StorageObjectId` 不同；避免内容存在性 oracle |
 | B4 | 隐藏文件大小/访问模式 | **未实现** | 对象大小 = 明文 + 41；中继可见 |
 | B5 | 向量检索 / embedding / 语义搜索 | **未实现（NOT_RUN）** | 只有 FTS5 + 结构化过滤 |
-| B6 | CJK 分词 | **受限** | FTS5 `unicode61 remove_diacritics 2` 按空白/标点切分；中文整段通常被当作一个 token，无法按词命中。没有词典分词、没有 bigram。短查询可能完全搜不到 |
+| B6 | CJK 分词 | **已改为 trigram，仍有边界** | v7 起 `search_index` 使用 FTS5 `trigram`：3 字及以上 CJK/英文可任意子串匹配；1–2 字短查询回退到 `search_docs` 的 LIKE 扫描（大库较慢）。仍无词典分词；旧库升级后需 `sv reindex` 重建 |
 | B7 | 全文索引字段 | **受限** | 只索引 `path`、`name`、`body`（白名单文本，≤256 KiB）；标签/备注/关系不进入 FTS，只能通过结构化过滤或 `stat` 查看 |
 | B8 | `modifiedAfter`/`modifiedBefore` 语义 | **已知缺陷** | `search` 用 `files.created_hlc` 的 wall time 过滤（文件创建时间），不是最后修改时间；因为 schema 没有 mtime/最后修改列 |
 | B9 | mtime / atime | **不保留** | 导入不读、写入不存；`versions` 只有 HLC 创建时间 |

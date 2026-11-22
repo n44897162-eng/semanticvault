@@ -26,7 +26,13 @@
 - [16. FTS 按 UNINDEXED 列删除导致 O(n²)](#16-fts-按-unindexed-列删除导致-on²)
 - [17. listEntries 的逐行 N+1 查询](#17-listentries-的逐行-n1-查询)
 - [18. 当前版本未去规范化](#18-当前版本未去规范化)
-- [19. 回归测试总表](#19-回归测试总表)
+- [19. 删除后无法按路径恢复、恢复后无路径](#19-删除后无法按路径恢复恢复后无路径)
+- [20. 文件与目录可占用同一路径](#20-文件与目录可占用同一路径)
+- [21. 路径冲突失败方在列表中显示为 null](#21-路径冲突失败方在列表中显示为-null)
+- [22. `keep_both` 未释放原路径](#22-keep_both-未释放原路径)
+- [23. 中文全文检索基本失效](#23-中文全文检索基本失效)
+- [24. Web 持久解锁离线为空 / 多标签通知未发送 / 修改时间过滤错误](#24-web-持久解锁离线为空--多标签通知未发送--修改时间过滤错误)
+- [25. 回归测试总表](#25-回归测试总表)
 
 ## 1. manifest 重建时丢失 `created_by`
 
@@ -469,7 +475,84 @@ FROM files f LEFT JOIN ...;
 - `tests/unit/vault.test.ts` → `vault: rename, copy, delete and restore keep history and content`
 - `scripts/bench.ts`（冷启动/列表；本文未运行）
 
-## 19. 回归测试总表
+## 19. 删除后无法按路径恢复、恢复后无路径
+
+**症状**
+`sv rm notes/a.md` 后 `sv restore notes/a.md` 报 `NOT_FOUND`；用 fileId 恢复成功但文件没有路径，`sv ls` 看不到；删除-修改冲突在恢复后仍留在冲突中心。
+
+**根因**
+- `resolveFileId` 只查活动路径，删除后的历史注册不可见；
+- `file.restore` 只清 tombstone，不重新注册路径；
+- `apply` 不关闭 `delete_modify` 冲突。
+
+**修复**
+`resolveFileIdForRestore` 回退到最近历史注册；`file.restore` 增加可选 `path`，apply 以 `${opId}#restore` 合成 op 重新注册并自动关闭 `delete_modify`；`Vault.restore` 默认使用最近历史路径。
+
+**回归**
+`tests/unit/vault.test.ts` → `vault: restore by path re-registers the file after deletion`；`tests/unit/conflict.test.ts` → `delete/modify: restore keeps the later edit and closes the conflict on every device`。
+
+## 20. 文件与目录可占用同一路径
+
+**症状**
+先 `mkdir projects` 再 `import --to projects` 会创建同路径文件；`importDirectory --to <文件路径>` 也可创建目录，导致列表/同步歧义。
+
+**修复**
+`resolveFreePath` 与 `ensureDirectory` 都检查活动目录/文件注册；冲突时返回 `NAME_CONFLICT`（自动重命名也会避开目录）。
+
+**回归**
+`tests/unit/vault.test.ts` → `paths: files and directories cannot share a path, and case variants collide`。
+
+## 21. 路径冲突失败方在列表中显示为 null
+
+**症状**
+两台设备并发创建同一路径后，冲突中心的双方都在，但列表里失败方 `path` 为 `null`。
+
+**根因**
+`listEntries` 的窗口查询只产出胜者；失败方没有行，未走 `displayPathFor` 回退。
+
+**修复**
+列表映射后对 `path === null` 的条目调用 `displayPathFor` 生成确定性冲突名（仅少量冲突条目，成本可控）。
+
+**回归**
+`tests/unit/conflict.test.ts` → `path conflict: resolving keep_both moves the loser and frees the path`。
+
+## 22. `keep_both` 未释放原路径
+
+**症状**
+路径冲突选择"全部保留"后，失败方改名副本出现，但原路径仍被双方注册，冲突会再次出现。
+
+**修复**
+`keep_both` 先对失败方在原路径执行 `path.remove`，再以 `conflict.resolve` 的 `rename` 注册冲突名；apply 内自动收敛。
+
+**回归**
+同上路径冲突用例（断言两设备路径集合一致、无残留 path 冲突）。
+
+## 23. 中文全文检索基本失效
+
+**症状**
+正文"个人语义数据中枢：本地优先……"搜"语义"/"本地优先"/"数据 中枢"均为 0 条。
+
+**根因**
+FTS5 `unicode61` 把整段中文当一个 token；用户按词/子串搜索无法命中。
+
+**修复**
+迁移 v7 改用 `trigram` 分词（≥3 字的任意子串，含 CJK）；新增 `search_docs` 影子表承载 1–2 字短查询的 AND 子串回退；新增 `sv reindex` 重建派生索引；旧库升级后需重建。
+
+**回归**
+`tests/unit/vault.test.ts` → `search: Chinese substring and multi-term queries work, and the index rebuilds`。
+
+## 24. Web 持久解锁离线为空 / 多标签通知未发送 / 修改时间过滤错误
+
+**症状与修复**
+- 勾选"记住解锁"后断网刷新，列表为空：`startSession` 现在先回放 OPFS 缓存的签名信封，再尝试联网拉取；
+- 勾选时没有立刻保存会话：变更处理器现在调用 `persistSession()`；
+- 多标签只监听不广播：`pullOps` 成功后 `BroadcastChannel.postMessage("refreshed")`；
+- `--after/--before` 用文件创建时间过滤：改为使用可见版本的 HLC（`modifiedHlc`）。
+
+**回归**
+`scripts/browser-e2e.mjs`（持久解锁 + 断网重载 + 离线下载）；`tests/unit/vault.test.ts` 搜索用例。
+
+## 25. 回归测试总表
 
 | # | 问题 | 关键回归测试 |
 | --- | --- | --- |
@@ -490,7 +573,13 @@ FROM files f LEFT JOIN ...;
 | 15 | 时钟偏移/pending | `model-based: three offline-capable devices converge...` |
 | 16 | FTS 删除 O(n²) | `vault: tags, notes, relations and search`；`scripts/bench.ts`（未跑） |
 | 17 | listEntries N+1 | `vault: create, import, read round-trip...`；`scripts/bench.ts`（未跑） |
-| 18 | current_version 反规范化 | `vault: identical content ... DAG`；`scripts/bench.ts`（未跑） |
+| 18 | current_version 反规范化 | `vault: identical content ... DAG`；`scripts/bench.ts` |
+| 19 | 删除恢复/路径 | `vault: restore by path re-registers...`；`delete/modify: restore keeps...` |
+| 20 | 文件/目录路径冲突 | `paths: files and directories cannot share a path...` |
+| 21 | 冲突名显示 | `path conflict: resolving keep_both...` |
+| 22 | keep_both 释放原路径 | 同上 |
+| 23 | CJK 全文检索 | `search: Chinese substring and multi-term queries...` |
+| 24 | Web 离线/多标签/时间过滤 | `scripts/browser-e2e.mjs`；搜索单测 |
 
 **复跑命令**（Node 24 需要 glob，不能用目录）：
 
@@ -502,4 +591,4 @@ node --test 'tests/interoperability/*.test.ts'
 node --test 'tests/crash-consistency/*.test.ts'
 ```
 
-2026-11-22 03:55 CST 全量结果：JS/TS **48/48 通过**；Rust `cargo test --locked` **6/6 通过**（两组命令见 README「测试」）。
+2026-11-22 10:45 CST 全量结果：JS/TS **57/57 通过**；Rust `cargo test --locked` **6/6 通过**（两组命令见 README「测试」）。

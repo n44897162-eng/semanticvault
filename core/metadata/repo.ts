@@ -690,12 +690,22 @@ export class Repo {
       const max = this.db.get<{ m: number | null }>("SELECT MAX(rowid_value) AS m FROM search_index_map")?.m;
       rowid = Number(max ?? 0) + 1;
     }
+    const body = row.body.slice(0, BODY_EXCERPT_BYTES);
+    this.db.run(
+      "INSERT INTO search_docs (file_id, version_id, path, name, body, content_type) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(file_id) DO UPDATE SET version_id = excluded.version_id, path = excluded.path, name = excluded.name, body = excluded.body, content_type = excluded.content_type",
+      row.fileId,
+      row.versionId,
+      row.path,
+      row.name,
+      body,
+      row.contentType,
+    );
     this.db.run(
       "INSERT INTO search_index (rowid, path, name, body, content_type, file_id, version_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
       rowid,
       row.path,
       row.name,
-      row.body.slice(0, BODY_EXCERPT_BYTES),
+      body,
       row.contentType,
       row.fileId,
       row.versionId,
@@ -712,6 +722,7 @@ export class Repo {
     if (existing) {
       this.db.run("DELETE FROM search_index WHERE rowid = ?", Number(existing.rowid_value));
       this.db.run("DELETE FROM search_index_map WHERE file_id = ?", fileId);
+      this.db.run("DELETE FROM search_docs WHERE file_id = ?", fileId);
     }
   }
 
@@ -736,6 +747,30 @@ export class Repo {
       query,
       limit,
     );
+  }
+
+  /** Substring fallback requiring every whitespace-separated term (AND). */
+  searchDocsLikeAll(terms: readonly string[], limit = 50): { file_id: string; snippet: string | null }[] {
+    if (terms.length === 0) return [];
+    const clauses: string[] = [];
+    const params: (string | number)[] = [];
+    for (const term of terms) {
+      const escaped = term.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_");
+      clauses.push("(path LIKE ? ESCAPE '\\' OR name LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')");
+      params.push(`%${escaped}%`, `%${escaped}%`, `%${escaped}%`);
+    }
+    params.push(limit);
+    return this.db
+      .all<{ file_id: string; body: string }>(
+        `SELECT file_id, body FROM search_docs WHERE ${clauses.join(" AND ")} LIMIT ?`,
+        ...params,
+      )
+      .map((row) => {
+        const needle = terms[0]!;
+        const index = row.body.toLowerCase().indexOf(needle.toLowerCase());
+        const snippet = index === -1 ? null : `…${row.body.slice(Math.max(0, index - 30), index + needle.length + 60)}…`;
+        return { file_id: row.file_id, snippet };
+      });
   }
 
   searchPathLike(needle: string, limit = 50): { file_id: string; path: string }[] {

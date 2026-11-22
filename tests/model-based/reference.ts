@@ -99,6 +99,7 @@ export class ReferenceModel {
       }
       case "file.restore": {
         this.file(op.file_id).deleted = false;
+        if (op.path !== undefined) this.register(op.file_id, op.path, hlc, `${opId}#restore`);
         return;
       }
       case "version.select": {

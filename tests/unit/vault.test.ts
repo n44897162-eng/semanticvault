@@ -182,3 +182,128 @@ test("vault: name conflicts are explicit and never overwrite", async () => {
   assert.match(autoRenamed.path ?? "", /conflict/);
   assert.equal(vault.conflicts().filter((c) => c.kind === "path").length, 0);
 });
+
+test("vault: restore by path re-registers the file after deletion", async () => {
+  const { vault } = await newVault();
+  const source = makeTmpDir("sv-src-");
+  const { file, data } = writeFixture(source, "keep.md", 9000, "restore-path");
+  const imported = await vault.importFile(file, { path: "docs/keep.md", tags: ["keep"] });
+  await vault.remove("docs/keep.md");
+  assert.equal(vault.entryByPath("docs/keep.md"), null);
+  // Restore by the deleted path: the historical registration is found and the
+  // path becomes active again.
+  const restoreId = vault.resolveFileIdForRestore("docs/keep.md");
+  assert.equal(restoreId, imported.fileId);
+  vault.restore(restoreId);
+  const entry = vault.entryByPath("docs/keep.md");
+  assert.equal(entry?.fileId, imported.fileId);
+  assert.deepEqual(entry?.tags, ["keep"]);
+  assert.deepEqual(await vault.readPath("docs/keep.md"), data);
+  // Restoring into an occupied path must be refused, not silently overwritten.
+  const other = writeFixture(source, "other.md", 100, "restore-occupied");
+  await vault.importFile(other.file, { path: "docs/other.md" });
+  await vault.importFile(other.file, { path: "docs/keep.md", autoRename: false }).then(
+    () => assert.fail("expected NAME_CONFLICT"),
+    (error: unknown) => assert.equal((error as SvError).code, "NAME_CONFLICT"),
+  );
+  const otherEntry = vault.entryByPath("docs/other.md")!;
+  assert.throws(
+    () => vault.restore(otherEntry.fileId, "docs/keep.md"),
+    (error: unknown) => error instanceof SvError && error.code === "NAME_CONFLICT",
+  );
+});
+
+test("maintenance: verify detects a missing object and gc never removes referenced chunks", async () => {
+  const { vault } = await newVault();
+  const source = makeTmpDir("sv-src-");
+  const { file } = writeFixture(source, "obj.bin", 30_000, "maintenance");
+  const imported = await vault.importFile(file, { path: "obj.bin" });
+  const chunks = vault.repo.versionChunks(imported.versionId);
+  const location = vault.repo.chunkState(chunks[0]!.chunk_id, vault.deviceId)!;
+  const target = vault.objects.objectPath(location.storage_object_id);
+  fs.rmSync(target, { force: true });
+  const report = await vault.verify({ deep: true });
+  assert.equal(report.ok, false);
+  assert.ok(report.issues.some((issue) => issue.kind === "missing_object" && issue.chunkId === chunks[0]!.chunk_id));
+  const gc = await vault.gc({ graceMs: 0, dryRun: false });
+  assert.equal(gc.removed, 0, "referenced chunks must never be collected");
+  // The metadata remains intact even though the object is missing.
+  assert.equal(vault.listEntries().length, 1);
+  await assert.rejects(() => vault.readFile(imported.fileId), (error: unknown) => error instanceof SvError && ["REMOTE_ONLY", "HASH_MISMATCH"].includes(error.code));
+});
+
+test("paths: files and directories cannot share a path, and case variants collide", async () => {
+  const { vault } = await newVault();
+  const source = makeTmpDir("sv-src-");
+  const { file } = writeFixture(source, "file.txt", 100, "dir-collision");
+  await vault.mkdir("projects");
+  await assert.rejects(() => vault.importFile(file, { path: "projects" }), (error: unknown) => error instanceof SvError && error.code === "NAME_CONFLICT");
+  await vault.importFile(file, { path: "projects/a.txt" });
+  await assert.rejects(() => vault.mkdir("projects/a.txt"), (error: unknown) => error instanceof SvError && error.code === "NAME_CONFLICT");
+  // Case-insensitive uniqueness prevents two entries that Windows would merge.
+  await assert.rejects(
+    () => vault.importFile(file, { path: "Projects/A.txt" }),
+    (error: unknown) => error instanceof SvError && error.code === "NAME_CONFLICT",
+  );
+  await assert.rejects(
+    () => vault.importDirectory(source, { destPath: "projects/a.txt" }),
+    (error: unknown) => error instanceof SvError && error.code === "NAME_CONFLICT",
+  );
+  assert.equal(vault.listEntries().length, 1);
+  assert.deepEqual(vault.listDirectory("").directories, ["projects"]);
+});
+
+test("search: Chinese substring and multi-term queries work, and the index rebuilds", async () => {
+  const { vault } = await newVault();
+  const source = makeTmpDir("sv-src-");
+  const chinese = path.join(source, "cn.md");
+  fs.writeFileSync(chinese, "个人语义数据中枢：本地优先的数据层。SemanticVault 是一个本地优先的项目。");
+  await vault.importFile(chinese, { path: "notes/cn.md", tags: ["中文"] });
+  assert.equal(vault.search({ text: "语义" }).length, 1, "two-character CJK query");
+  assert.equal(vault.search({ text: "本地优先" }).length, 1, "four-character CJK phrase");
+  assert.equal(vault.search({ text: "数据 中枢" }).length, 1, "multi-term CJK AND");
+  assert.equal(vault.search({ text: "不存在的词" }).length, 0);
+  const rebuilt = await vault.rebuildSearchIndex();
+  assert.ok(rebuilt.queued >= 1);
+  assert.equal(vault.search({ text: "本地优先" }).length, 1, "index rebuild keeps results");
+  assert.equal((await vault.verify({ deep: false })).issues.filter((issue) => issue.kind === "index_missing").length, 0);
+});
+
+test("paths: a file cannot shadow a directory subtree", async () => {
+  const { vault } = await newVault();
+  const source = makeTmpDir("sv-src-");
+  const { file } = writeFixture(source, "x.bin", 100, "namespace");
+  await vault.importFile(file, { path: "a" });
+  await assert.rejects(
+    () => vault.importFile(file, { path: "a/b.txt" }),
+    (error: unknown) => error instanceof SvError && error.code === "NAME_CONFLICT",
+  );
+  await vault.importFile(file, { path: "docs/readme.md" });
+  await assert.rejects(
+    () => vault.importFile(file, { path: "docs" }),
+    (error: unknown) => error instanceof SvError && error.code === "NAME_CONFLICT",
+  );
+  await assert.rejects(
+    () => vault.mkdir("a/sub"),
+    (error: unknown) => error instanceof SvError && error.code === "NAME_CONFLICT",
+  );
+  await assert.rejects(
+    () => vault.rename("docs/readme.md", "a/moved.md"),
+    (error: unknown) => error instanceof SvError && error.code === "NAME_CONFLICT",
+  );
+});
+
+test("paths: rename cannot move a file into its own path", async () => {
+  const { vault } = await newVault();
+  const source = makeTmpDir("sv-src-");
+  const { file } = writeFixture(source, "self.bin", 100, "self-move");
+  await vault.importFile(file, { path: "self" });
+  await assert.rejects(
+    () => vault.rename("self", "self/child"),
+    (error: unknown) => error instanceof SvError && error.code === "UNSUPPORTED_OPERATION",
+  );
+  await assert.rejects(
+    () => vault.copy("self", "self/copy"),
+    (error: unknown) => error instanceof SvError && error.code === "NAME_CONFLICT",
+  );
+});

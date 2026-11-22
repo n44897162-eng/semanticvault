@@ -228,7 +228,7 @@ async function main(): Promise<void> {
     case "ls": {
       await withVault(args, async (vault) => {
         const target = args.positional[1] ?? "";
-        const listing = target === "" ? { directories: [] as string[], files: vault.listEntries() } : vault.listDirectory(target);
+        const listing = vault.listDirectory(target);
         output(args, listing, () => {
           for (const dir of listing.directories) process.stdout.write(`d  ${dir}/\n`);
           for (const entry of listing.files) {
@@ -271,12 +271,13 @@ async function main(): Promise<void> {
       await withVault(args, async (vault) => {
         const target = args.positional[1];
         if (!target) throw new SvError("UNSUPPORTED_OPERATION", "usage: sv cat <vaultDir> <path> [--download] [--out file]");
+        const fileId = vault.resolveFileId(target);
         if (has(args, "--download")) {
           const relayUrl = requireRelay(vault);
           const engine = new SyncEngine(vault, relayFor(vault, relayUrl));
-          await engine.ensureLocalContent(vault.resolveFileId(target));
+          await engine.ensureLocalContent(fileId);
         }
-        const bytes = await vault.readPath(target);
+        const bytes = await vault.readFile(fileId);
         const out = flag(args, "--out");
         if (out) {
           await fsp.writeFile(out, bytes);
@@ -326,6 +327,16 @@ async function main(): Promise<void> {
       await withVault(args, async (vault) => {
         const target = args.positional[1];
         if (!target) throw new SvError("UNSUPPORTED_OPERATION", "usage: sv rm <vaultDir> <path>");
+        const normalized = target.replace(/^\/+|\/+$/gu, "");
+        const isDirectory =
+          vault.repo.db.get("SELECT 1 AS x FROM directories WHERE path_key = ? AND deleted_hlc IS NULL", normalized.toLowerCase()) !== undefined ||
+          vault.listDirectory(normalized).directories.length > 0 ||
+          vault.listDirectory(normalized).files.length > 1;
+        if (isDirectory) {
+          throw new SvError("UNSUPPORTED_OPERATION", "directory removal is not implemented in v1", {
+            hint: "删除目录中的文件（sv rm <file>）即可；空目录记录可保留。v1 不提供递归删除，避免误删。",
+          });
+        }
         const result = await vault.remove(target);
         process.stdout.write(`deleted ${target} (tombstone for ${result.fileId}; content retained)\n`);
       });
@@ -334,9 +345,11 @@ async function main(): Promise<void> {
     case "restore": {
       await withVault(args, async (vault) => {
         const target = args.positional[1];
-        if (!target) throw new SvError("UNSUPPORTED_OPERATION", "usage: sv restore <vaultDir> <fileId>");
-        await vault.restore(vault.resolveFileId(target));
-        process.stdout.write(`restored ${target}\n`);
+        if (!target) throw new SvError("UNSUPPORTED_OPERATION", "usage: sv restore <vaultDir> <fileId|path> [--to path]");
+        const fileId = vault.resolveFileIdForRestore(target);
+        vault.restore(fileId, flag(args, "--to"));
+        const entry = vault.listEntries({ includeDeleted: true }).find((candidate) => candidate.fileId === fileId);
+        process.stdout.write(`restored ${target} (${fileId})${entry?.path ? ` at ${entry.path}` : " without a path"}\n`);
       });
       return;
     }
@@ -441,6 +454,13 @@ async function main(): Promise<void> {
             if (conflict.versionB) process.stdout.write(`    b: ${conflict.versionB}\n`);
           }
         });
+      });
+      return;
+    }
+    case "reindex": {
+      await withVault(args, async (vault) => {
+        const result = await vault.rebuildSearchIndex();
+        output(args, result, () => process.stdout.write(`reindexed ${result.processed}/${result.queued} file(s)\n`));
       });
       return;
     }
@@ -710,6 +730,19 @@ async function main(): Promise<void> {
         const masterKey = finishJoin(joinerState, grantFile.grant, invite);
         const privateKey = hexToBytes(stateFile.private_key);
         const publicKey = hexToBytes(stateFile.public_key);
+        const deviceId = stateFile.request.joiner_device_id;
+        // Enroll on the relay *before* creating local state: a failed enrollment
+        // must not leave a half-created vault behind.
+        let relayClient: HttpRelayClient | null = null;
+        if (grantFile.relay_url) {
+          relayClient = new HttpRelayClient({
+            baseUrl: grantFile.relay_url,
+            vaultId: invite.vault_id,
+            deviceId,
+            privateKey,
+          });
+          await relayClient.enrollDevice(grantFile.enrollment);
+        }
         const vault = await Vault.createJoined({
           dir,
           passphrase,
@@ -724,11 +757,9 @@ async function main(): Promise<void> {
           },
         });
         try {
-          if (grantFile.relay_url) {
+          if (relayClient && grantFile.relay_url) {
             vault.repo.setSetting("relay_url", grantFile.relay_url);
-            const client = relayFor(vault, grantFile.relay_url);
-            await client.enrollDevice(grantFile.enrollment);
-            const engine = new SyncEngine(vault, client);
+            const engine = new SyncEngine(vault, relayClient);
             const report = await engine.runOnce();
             process.stdout.write(`joined vault ${vault.vaultId} as ${vault.deviceId}\n`);
             process.stdout.write(`initial sync: fetched ${report.fetchedOps}, applied ${report.appliedOps}, uploaded ${report.uploadedOps}\n`);
@@ -831,6 +862,7 @@ function printHelp(): void {
   sv relation add|remove <dir> <source> <type> <target>
   sv search <dir> [text] [--tag tag] [--type mime] [--local-only] [--conflicts]
   sv conflict list <dir> | sv conflict resolve <dir> <id> --keep a|b|both
+  sv reindex <dir>                    # rebuild the derived full-text index
   sv verify <dir> [--deep] [--json]
   sv gc <dir> [--force] [--grace-hours 24]
   sv backup <dir> <targetDir>
@@ -846,6 +878,13 @@ unless a relay is configured explicitly.
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) {
+  // Piping CLI output into `head`/`less` must not print a stack trace.
+  const ignoreEpipe = (error: NodeJS.ErrnoException): void => {
+    if (error.code === "EPIPE") process.exit(0);
+    throw error;
+  };
+  process.stdout.on("error", ignoreEpipe);
+  process.stderr.on("error", ignoreEpipe);
   main().catch((error: unknown) => {
     const sv = isSvError(error) ? error : new SvError("OUTCOME_UNKNOWN", error instanceof Error ? error.message : String(error));
     process.stderr.write(`error [${sv.code}]: ${sv.message}\n`);

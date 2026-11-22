@@ -1,4 +1,4 @@
-# SQLite 元数据 schema 说明（schema v6）
+# SQLite 元数据 schema 说明（schema v7）
 
 > 本文逐表说明**写入者、事务边界、恢复方式与不变量**。表结构以 `core/metadata/schema.ts` 为准；迁移策略与备份见 [ADR-0004](../adr/0004-sqlite-schema-and-migrations.md)；查询层在 `core/metadata/repo.ts`。
 >
@@ -431,13 +431,27 @@
 - **恢复**：纯派生数据；可整表清空后重建。
 - **不变量**：`file_id ↔ rowid_value` 一对一；FTS 行必须通过该 rowid 删除（按 `file_id` 的 UNINDEXED 列删除在 FTS5 上不可靠）。
 
+### `search_docs`（v7，普通表）
+
+全文检索的影子表，保存截断后的 `path/name/body` 与 `version_id`，用于 trigram 无法覆盖的 1–2 字符查询回退，以及索引过期判断。
+
+| 列 | 说明 |
+| --- | --- |
+| `file_id` TEXT PK | 逻辑文件 |
+| `version_id` TEXT NOT NULL | 被索引的版本（用于 stale 检测） |
+| `path`/`name`/`body` TEXT NOT NULL | 截断文本（body ≤ 256 KiB） |
+| `content_type` TEXT NOT NULL | 内容类型提示 |
+
+- **写入者**：`indexDocument`（与 FTS 行、`search_index_map` 同事务）；`removeDocument` 同步删除。
+- **恢复方式**：派生数据，可 `sv reindex` 重建。
+
 ### `search_index`（FTS5 虚表）
 
 | 列 | 说明 |
 | --- | --- |
 | `path` / `name` / `body` | 可检索文本 |
 | `content_type` / `file_id` / `version_id` | UNINDEXED 负载 |
-| tokenizer | `unicode61 remove_diacritics 2` |
+| tokenizer | `trigram`（v7 起；支持 CJK 与任意 ≥3 字符子串） |
 
 - **写入者**：`indexDocument`（通过 `search_index_map` 决定 rowid：已有则 `DELETE WHERE rowid` 后重插，否则分配新 rowid）；`removeDocument`（按 map 的 rowid 删除）。
 - **事务边界**：与 `index_jobs` 状态更新同事务。

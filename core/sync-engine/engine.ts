@@ -180,6 +180,19 @@ export class SyncEngine {
         const result = await this.transport.appendOps(envelopes);
         this.vault.repo.markUploaded(pending.map((row) => row.op_id));
         uploaded += result.accepted + result.duplicated;
+        // A revocation performed offline must also reach the relay, otherwise the
+        // revoked device keeps write access.
+        for (const row of pending) {
+          if (row.kind !== "device.revoke") continue;
+          try {
+            const payload = JSON.parse(row.payload_json) as { data?: { device_id?: string } };
+            const target = payload.data?.device_id;
+            if (target) await this.transport.revokeDevice(target);
+          } catch (error) {
+            const sv = isSvError(error) ? error : new SvError("NETWORK_UNAVAILABLE", String(error));
+            issues.push({ phase: "VERIFY", code: sv.code, message: `relay revocation failed: ${sv.message}`, retryable: sv.retryable, opId: row.op_id });
+          }
+        }
       } catch (error) {
         const sv = isSvError(error) ? error : new SvError("NETWORK_UNAVAILABLE", String(error));
         issues.push({ phase: "VERIFY", code: sv.code, message: sv.message, retryable: sv.retryable });

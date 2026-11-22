@@ -50,8 +50,8 @@ CI 命令：`bash scripts/ci.sh`（包含类型检查、5 组测试、向量冻�
 ```
 == typecheck ==
 == unit + model + crash + security + interoperability ==
-ℹ tests 48
-ℹ pass 48
+ℹ tests 57
+ℹ pass 57
 ℹ fail 0
 == vectors are frozen ==
 == sbom ==
@@ -76,15 +76,15 @@ CI OK
 
 | 指标 | 实测 | 预算 | 结果 |
 | --- | ---: | ---: | :---: |
-| 冷却启动（100k 元数据，打开 + 首次全量列表 P95） | 2267 ms | 5000 ms | ✅ |
-| 路径检索 P95 | 35.7 ms | 200 ms | ✅ |
-| 全文检索（FTS5）P95 | 57.1 ms | 500 ms | ✅ |
-| 标签过滤 P95 | 3.9 ms | 200 ms | ✅ |
+| 冷却启动（100k 元数据，打开 + 首次全量列表 P95） | 2680 ms | 5000 ms | ✅ |
+| 路径检索 P95 | 80.3 ms | 200 ms | ✅ |
+| 全文检索（FTS5）P95 | 96.2 ms | 500 ms | ✅ |
+| 标签过滤 P95 | 3.6 ms | 200 ms | ✅ |
 | 同步状态扫描（一次聚合） | 0.1 ms | — | ✅ |
-| 64 MiB 导入吞吐（每 chunk fsync + 读回校验） | 6.9 MiB/s | 无硬预算，记录基线 | — |
-| 基准进程峰值 RSS | 730 MiB | < 1024 MiB | ✅ |
+| 64 MiB 导入吞吐（每 chunk fsync + 读回校验） | 6.6 MiB/s | 无硬预算，记录基线 | — |
+| 基准进程峰值 RSS | 959 MiB | < 1024 MiB | ✅ |
 
-语料：100,000 个文件；seed 83659 ms；环境：Node v24.22.3、4 vCPU、718 MiB 启动 RSS。
+语料：100,000 个文件；seed 92044 ms；环境：Node v24.22.3、4 vCPU、968 MiB 进程 RSS（结果生成时）。
 
 原始结果：[bench-100k.json](performance/bench-100k.json)。方法见 [performance/README.md](performance/README.md)。
 
@@ -104,7 +104,7 @@ CI OK
 6. **块内断点续传**：chunk 级可独立重传；单 chunk 内 resume 未实现（任务书标注为优化项）。
 7. **符号链接**：默认不同步（导入时跳过/报错），与任务书 v1 一致。
 8. **mtime**：未单独保存原始文件 mtime；版本时间使用 HLC。
-9. **CJK 分词**：FTS5 `unicode61`，对连续中文按整段 token 处理；子串检索通过路径 LIKE 回退，长中文句内的 2 字检索可能漏检（已记录限制）。
+9. **CJK 分词**：v7 起全文索引使用 FTS5 `trigram`，中文 ≥3 字可子串命中；1–2 字短查询回退到 `search_docs` 的 LIKE 扫描（大库较慢）。无词典级分词。
 10. **压缩**：P0 明确不压缩 chunk。
 11. **前向保密**：设备撤销后，已持有 Vault 密钥的设备仍可解密历史/未来内容；UI/文档不得宣称相反（见 `docs/security/threat-model.md`）。
 12. **Rust 核心 / Windows / Android 的 CI**：`NOT_RUN`；本机无对应工具链。
@@ -159,7 +159,7 @@ SV_PASSPHRASE='…' node apps/cli/main.ts init ./vault
 
 ## 9. 数据兼容与迁移
 
-- 数据库 schema 版本 6，逐版本事务化迁移；打开前做一致性备份（`VACUUM`/文件复制），迁移校验和不匹配或库版本更高时**拒绝打开**（不破坏）。
+- 数据库 schema 版本 7，逐版本事务化迁移；打开前做一致性备份（`VACUUM`/文件复制），迁移校验和不匹配或库版本更高时**拒绝打开**（不破坏）。
 - 协议 `protocol=1`、对象格式 `format_version=1`、manifest `format_version=1`；任何格式变更必须新增版本并保留旧版本读取（见 ADR-0002/0003）。
 - 恢复套件格式 `format_version=1`，包含 `key_file` 与设备公钥信任锚；不含明文内容或私钥。
 
@@ -172,3 +172,18 @@ SV_PASSPHRASE='…' node apps/cli/main.ts init ./vault
 5. **服务端速率**：内存令牌桶，重启后清零；生产需持久化限速状态。
 6. **浏览器持久解锁**：localStorage 方案仅作风险选项，未使用 WebCrypto 非导出密钥封装。
 7. **性能**：100k 元数据在 4 GiB VM 上达到预算（见 §5），但 Web 端全量投影在 100k 规模未做基准（`NOT_RUN`），预期受浏览器内存限制，应分页/增量投影（P1）。
+
+## 11. 后续审计轮修复（2026-11-22 第二轮）
+
+在发布前的人工审计中又发现并修复了以下真实缺陷（均有回归测试，见 BUGLOG §19–§24）：
+
+1. **删除后恢复**：`sv restore <path>` 原先找不到已删除文件；恢复后路径不重建，文件“复活但不可见”。现在按历史路径解析、`file.restore` 携带路径并用合成 op 重新注册，同时自动关闭 delete/modify 冲突。
+2. **命名空间**：文件与目录可占用同一路径，甚至出现 `a`（文件）与 `a/b` 并存。现在导入/重命名/建目录都会校验祖先与后代，返回 `NAME_CONFLICT`；禁止把文件移动进自身子树。
+3. **路径冲突显示与解决**：并发同名创建时失败方列表显示 `null`；`keep_both` 后原路径未释放导致冲突复现。现在使用确定性冲突名，`keep_both` 先移除失败方原注册再登记冲突名，两设备收敛一致。
+4. **中文全文检索**：`unicode61` 将连续中文当成一个 token，2 字/词组查询基本失效。迁移 v7 改用 `trigram` + `search_docs` 影子表（1–2 字短查询 AND 回退），新增 `sv reindex`；旧库升级需重建索引。
+5. **Web 离线**：持久解锁后断网刷新列表为空（只信任内存投影）；勾选“记住”时未立即保存会话；多标签只监听不广播。现在先回放 OPFS 缓存信封、勾选即保存、同步成功广播。真实 Chrome 测试覆盖“持久解锁→停中继→重载→离线浏览/下载”。
+6. **撤销传播**：离线执行 `device.revoke` 后，中继侧未收到撤销，被撤销设备仍可写。同步引擎现在在上传 revoke 操作后调用中继撤销接口。
+7. **修改时间过滤**：`--after/--before` 误用文件创建时间；改用可见版本的 HLC。
+8. **CLI 稳健性**：管道到 `head` 因 EPIPE 打印堆栈；根目录列表不显示目录；`rm <dir>` 提示含糊；`cat` 不支持 fileId。均已修复。
+9. **性能回归修复**：SQLite 读缓存/内存映射、`files.current_version_id` 去规范化、FTS 按 rowid 删除（原为 O(n²)）、按 ID 定点水合；重跑 100k 基准后冷启动 2680 ms、路径 80.3 ms、全文 96.2 ms、标签 3.6 ms，均回到预算内。
+10. **代价**：trigram 全文索引使 100k 元数据 DB 约 367 MiB（原 unicode61 约 85 MiB），峰值 RSS 959 MiB（仍 <1 GiB）；已记录在性能方法与限制中。

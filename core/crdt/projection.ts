@@ -31,6 +31,7 @@ interface PathRegistration {
   readonly path: string;
   readonly hlc: string;
   readonly opId: string;
+  readonly device: string;
 }
 
 interface ProjectedFile {
@@ -164,7 +165,7 @@ export class Projection {
     switch (op.kind) {
       case "file.create": {
         this.file(op.file_id);
-        this.register(op.file_id, op.path, hlc, envelope.op_id);
+        this.register(op.file_id, op.path, hlc, envelope.op_id, envelope.device_id);
         return;
       }
       case "version.put": {
@@ -184,7 +185,7 @@ export class Projection {
         return;
       }
       case "path.register": {
-        this.register(op.file_id, op.path, hlc, envelope.op_id);
+        this.register(op.file_id, op.path, hlc, envelope.op_id, envelope.device_id);
         return;
       }
       case "path.remove": {
@@ -201,6 +202,7 @@ export class Projection {
       }
       case "file.restore": {
         this.file(op.file_id).deleted = false;
+        if (op.path !== undefined) this.register(op.file_id, op.path, hlc, `${envelope.op_id}#restore`, envelope.device_id);
         return;
       }
       case "version.select": {
@@ -230,7 +232,7 @@ export class Projection {
         return;
       case "conflict.resolve": {
         this.conflicts.delete(op.conflict_id);
-        if (op.rename) this.register(op.rename.file_id, op.rename.to_path, hlc, `${envelope.op_id}#rename`);
+        if (op.rename) this.register(op.rename.file_id, op.rename.to_path, hlc, `${envelope.op_id}#rename`, envelope.device_id);
         return;
       }
       case "device.add": {
@@ -244,12 +246,12 @@ export class Projection {
     }
   }
 
-  private register(fileId: string, path: string, hlc: string, opId: string): void {
+  private register(fileId: string, path: string, hlc: string, opId: string, device: string): void {
     const key = pathKey(path);
     const file = this.file(fileId);
     const bucket = file.regs.get(key) ?? new Map<string, PathRegistration>();
     const existing = bucket.get(fileId);
-    if (!existing || compareHlcStrings(hlc, existing.hlc) > 0) bucket.set(fileId, { path, hlc, opId });
+    if (!existing || compareHlcStrings(hlc, existing.hlc) > 0) bucket.set(fileId, { path, hlc, opId, device });
     file.regs.set(key, bucket);
   }
 
@@ -317,7 +319,7 @@ export class Projection {
   displayPath(fileId: string): string | null {
     const file = this.files.get(fileId);
     if (!file) return null;
-    let chosen: { path: string; isWinner: boolean } | null = null;
+    let chosen: { path: string; isWinner: boolean; device: string } | null = null;
     for (const key of file.regs.keys()) {
       const registration = file.regs.get(key)?.get(fileId);
       if (!registration) continue;
@@ -325,10 +327,10 @@ export class Projection {
       if (removed !== undefined && compareHlcStrings(removed, registration.hlc) >= 0) continue;
       const winner = this.activeRegistrations(key)[0];
       const isWinner = winner?.fileId === fileId;
-      if (!chosen || (isWinner && !chosen.isWinner)) chosen = { path: registration.path, isWinner };
+      if (!chosen || (isWinner && !chosen.isWinner)) chosen = { path: registration.path, isWinner, device: registration.device };
     }
     if (!chosen) return null;
-    return chosen.isWinner ? chosen.path : conflictPath(chosen.path, deviceOfFile(this, fileId).slice(4));
+    return chosen.isWinner ? chosen.path : conflictPath(chosen.path, chosen.device);
   }
 
   conflictsList(): { id: string; kind: string; fileId: string; a: string; b: string }[] {
@@ -415,11 +417,6 @@ export class Projection {
       return false;
     });
   }
-}
-
-function deviceOfFile(projection: Projection, fileId: string): string {
-  const versions = projection.versions(fileId);
-  return versions[0]?.device ?? "dev_unknown";
 }
 
 function compareHlcStrings(a: string, b: string): number {

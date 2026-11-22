@@ -63,3 +63,94 @@ test("concurrent edits keep both versions and block silent merging", async () =>
   await a.lock();
   await b.lock();
 });
+
+test("path conflict: resolving keep_both moves the loser and frees the path", async () => {
+  const relay = new MemoryRelay(new Rng("path-conflict-resolve"));
+  const a = await Vault.create({ dir: makeTmpDir("sv-pc-a-"), passphrase: PASSPHRASE, deviceName: "a", kdf: TEST_KDF, chunker: TEST_CHUNKER });
+  relay.registerVault(a.vaultId, a.deviceId, a.device.publicKey, "a");
+  const b = await Vault.createJoined({
+    dir: makeTmpDir("sv-pc-b-"), passphrase: PASSPHRASE, vaultId: a.vaultId, masterKey: a.keys.masterKey,
+    deviceName: "b", kdf: TEST_KDF, chunker: TEST_CHUNKER,
+    trustedPeer: { deviceId: a.deviceId, publicKeyHex: Buffer.from(a.device.publicKey).toString("hex"), name: "a" },
+  });
+  relay.addDevice(a.vaultId, b.deviceId, b.device.publicKey, "b");
+  await a.enrollDevice(b.deviceId, Buffer.from(b.device.publicKey).toString("hex"), "b");
+  const ea = new SyncEngine(a, relay.transport(a.vaultId, a.deviceId));
+  const eb = new SyncEngine(b, relay.transport(b.vaultId, b.deviceId));
+  const src = makeTmpDir("sv-pc-src-");
+  fs.writeFileSync(path.join(src, "a.txt"), "from a");
+  fs.writeFileSync(path.join(src, "b.txt"), "from b");
+  const ia = await a.importFile(path.join(src, "a.txt"), { path: "shared/same.txt", autoRename: true });
+  const ib = await b.importFile(path.join(src, "b.txt"), { path: "shared/same.txt", autoRename: true });
+  for (let round = 0; round < 3; round++) {
+    await ea.runOnce();
+    await eb.runOnce();
+  }
+  const conflict = a.conflicts().find((candidate) => candidate.kind === "path")!;
+  assert.ok(conflict, "path conflict exists on both devices");
+  assert.deepEqual(
+    a.listEntries().map((entry) => entry.path).sort(),
+    b.listEntries().map((entry) => entry.path).sort(),
+    "both devices show the same conflict names",
+  );
+  a.resolveConflict(conflict.id, "keep_both");
+  for (let round = 0; round < 4; round++) {
+    await ea.runOnce();
+    await eb.runOnce();
+  }
+  const aPaths = a.listEntries().map((entry) => entry.path).sort();
+  const bPaths = b.listEntries().map((entry) => entry.path).sort();
+  assert.deepEqual(aPaths, bPaths);
+  assert.ok(aPaths.some((value) => value === "shared/same.txt"), "winner keeps the original path");
+  assert.ok(aPaths.some((value) => value?.includes("(conflict ") && value.endsWith(".txt")), "loser keeps its content under a conflict name");
+  assert.equal(a.conflicts().filter((candidate) => candidate.kind === "path").length, 0);
+  assert.equal(b.conflicts().filter((candidate) => candidate.kind === "path").length, 0);
+  assert.ok(a.entryByPath("shared/same.txt"));
+  assert.ok(b.entryByPath("shared/same.txt"));
+  await a.lock();
+  await b.lock();
+  void ia;
+  void ib;
+});
+
+test("delete/modify: restore keeps the later edit and closes the conflict on every device", async () => {
+  const relay = new MemoryRelay(new Rng("delete-modify-restore"));
+  const a = await Vault.create({ dir: makeTmpDir("sv-dm-a-"), passphrase: PASSPHRASE, deviceName: "a", kdf: TEST_KDF, chunker: TEST_CHUNKER });
+  relay.registerVault(a.vaultId, a.deviceId, a.device.publicKey, "a");
+  const b = await Vault.createJoined({
+    dir: makeTmpDir("sv-dm-b-"), passphrase: PASSPHRASE, vaultId: a.vaultId, masterKey: a.keys.masterKey,
+    deviceName: "b", kdf: TEST_KDF, chunker: TEST_CHUNKER,
+    trustedPeer: { deviceId: a.deviceId, publicKeyHex: Buffer.from(a.device.publicKey).toString("hex"), name: "a" },
+  });
+  relay.addDevice(a.vaultId, b.deviceId, b.device.publicKey, "b");
+  await a.enrollDevice(b.deviceId, Buffer.from(b.device.publicKey).toString("hex"), "b");
+  const ea = new SyncEngine(a, relay.transport(a.vaultId, a.deviceId));
+  const eb = new SyncEngine(b, relay.transport(b.vaultId, b.deviceId));
+  const src = makeTmpDir("sv-dm-src-");
+  fs.writeFileSync(path.join(src, "doc.txt"), "base");
+  const imported = await a.importFile(path.join(src, "doc.txt"), { path: "doc.txt" });
+  await ea.runOnce();
+  await eb.runOnce();
+  await a.remove("doc.txt");
+  await b.writeFileAtPath("doc.txt", new TextEncoder().encode("edited after delete"));
+  for (let round = 0; round < 4; round++) {
+    await ea.runOnce();
+    await eb.runOnce();
+  }
+  assert.ok(a.conflicts().some((conflict) => conflict.kind === "delete_modify"));
+  a.restore(a.resolveFileIdForRestore("doc.txt"), "doc.txt");
+  for (let round = 0; round < 4; round++) {
+    await ea.runOnce();
+    await eb.runOnce();
+  }
+  for (const [vault, engine] of [[a, ea], [b, eb]] as const) {
+    assert.equal(vault.conflicts().filter((conflict) => conflict.kind === "delete_modify").length, 0);
+    assert.ok(vault.entryByPath("doc.txt"), "path restored on both devices");
+    await engine.ensureLocalContent(imported.fileId);
+    assert.equal(new TextDecoder().decode(await vault.readPath("doc.txt")), "edited after delete", "the later edit wins the visible view");
+  }
+  assert.equal(a.versions(imported.fileId).length, 2);
+  assert.equal(b.versions(imported.fileId).length, 2);
+  await a.lock();
+  await b.lock();
+});

@@ -324,6 +324,28 @@ UPDATE files SET current_version_id = (
 CREATE INDEX files_current_version ON files(current_version_id);
 `;
 
+const M7 = `
+DROP TABLE IF EXISTS search_index;
+CREATE VIRTUAL TABLE search_index USING fts5(
+  path, name, body, content_type UNINDEXED, file_id UNINDEXED, version_id UNINDEXED,
+  tokenize = 'trigram'
+);
+CREATE TABLE search_docs (
+  file_id      TEXT PRIMARY KEY,
+  version_id   TEXT NOT NULL,
+  path         TEXT NOT NULL,
+  name         TEXT NOT NULL,
+  body         TEXT NOT NULL,
+  content_type TEXT NOT NULL
+) STRICT;
+DROP TABLE IF EXISTS search_index_map;
+CREATE TABLE search_index_map (
+  file_id TEXT PRIMARY KEY,
+  rowid_value INTEGER NOT NULL UNIQUE
+) STRICT;
+CREATE INDEX search_docs_path ON search_docs(path);
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, name: "initial", sql: M1 },
   { version: 2, name: "directories-and-selection", sql: M2 },
@@ -331,5 +353,6 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 4, name: "pending-op-diagnostics", sql: M4 },
   { version: 5, name: "fts-rowid-map", sql: M5 },
   { version: 6, name: "current-version-column", sql: M6 },
+  { version: 7, name: "trigram-fulltext", sql: M7 },
 ];
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;
