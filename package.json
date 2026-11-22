@@ -21,7 +21,10 @@
     "vectors": "node scripts/gen-vectors.ts",
     "sbom": "node scripts/sbom.mjs",
     "relay": "node apps/relay-server/main.ts",
-    "sv": "node apps/cli/main.ts"
+    "sv": "node apps/cli/main.ts",
+    "build:fuse": "bash scripts/build-fuse.sh",
+    "mount": "node apps/fuse-vfs/mount.ts",
+    "vault-service": "node apps/vault-service/main.ts"
   },
   "dependencies": {
     "@noble/ciphers": "^2.4.0",

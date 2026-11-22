@@ -1,0 +1,10 @@
+[package]
+name = "semanticvault-fuse"
+version = "0.1.0"
+edition = "2021"
+description = "FUSE adapter for the SemanticVault local service (POSIX reference implementation of the virtual-disk contract)"
+
+[dependencies]
+fuser = { version = "0.14", default-features = false }
+libc = "0.2"
+serde_json = "1"

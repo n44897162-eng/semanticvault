@@ -7,6 +7,9 @@ cd "$(dirname "$0")/.."
 echo "== typecheck =="
 npx tsc -p tsconfig.json
 
+echo "== fuse adapter =="
+bash scripts/build-fuse.sh
+
 echo "== unit + model + crash + security + interoperability =="
 node --test \
   "tests/unit/*.test.ts" \

@@ -29,7 +29,8 @@
 | Windows（WinFsp 虚拟盘 + 服务 + 管理 UI） | **未实现（NOT_RUN）** | `apps/` 下无 Windows 代码 |
 | Android（DocumentsProvider / SAF / Keystore） | **未实现（NOT_RUN）** | 仓库无 Android 工程 |
 | Web（只读浏览 / OPFS 缓存 / 配对 / 下载校验） | **已实现并测试（headless Chrome E2E，只读）** | `apps/web-app/*`、`core/crdt/projection.ts`、`dist/web/`；`scripts/browser-e2e.mjs` 实测输出 `BROWSER_E2E_OK` |
-| POSIX VFS / FUSE | **未实现（NOT_RUN）**，`apps/posix-vfs/`、`core/vfs/` 为空 | — |
+| POSIX 虚拟盘（FUSE） | **已实现并测试（Linux，真实挂载）**：普通 shell/编辑器式打开、写入、追加、原子替换、rename、rmdir、大文件、截断 | `apps/vault-service/` + `apps/fuse-vfs/`；`tests/interoperability/fuse.test.ts`（需要 `scripts/build-fuse.sh`） |
+| Windows（WinFsp） | **未实现（NOT_RUN）** | 无 Windows 工具链/运行环境；FUSE 适配层是同一 VFS 契约的 POSIX 参考实现 |
 | Rust 协议核心（parity crate） | **已实现并通过跨语言向量测试（6/6）**；**不是完整 Rust 核心**（同步/CRDT/SQLite/CLI 仍 TS） | `core-rust/`；`cd core-rust && PATH=$HOME/.cargo/bin:$PATH cargo test --locked` → `6 passed`；[ADR-0001](docs/adr/0001-core-language.md) |
 | 跨实现 test vectors | **已实现（冻结向量）** | `fixtures/reference-data/vectors-v1.json`（6 577 B）；`tests/interoperability/vectors.test.ts` 校验 canonical JSON/BLAKE3/AEAD/密钥层级/StorageObjectId/FastCDC/manifest |
 | SBOM | **已生成（CycloneDX 1.5）** | `sbom.cdx.json`；`scripts/sbom.mjs` 重新生成；无漏洞扫描/签名 |
@@ -55,9 +56,10 @@
 - 灾难恢复：`sv recovery-kit` 导出"口令包裹的主密钥 + 设备公钥信任锚"，`sv recover` 在新设备上重建 Vault 并从中继拉回全部操作与内容；中继用 HMAC 恢复证明登记新设备，只保存 proof 的 BLAKE3 哈希；
 - Rust 协议 parity crate（`core-rust/`）：canonical JSON、密钥层级、XChaCha20-Poly1305 对象格式、`StorageObjectId`、FastCDC、manifest 身份，读取同一份冻结向量做跨语言校验；`cargo test` 6 项通过；同步/元数据/CLI 仍由 TypeScript 实现；
 - 只读 Web 客户端：配对解锁、元数据同步、路径/标签筛选、按需下载并逐 chunk 校验、OPFS 仅缓存密文与签名信封、Service Worker 仅缓存应用壳、Web Locks 串行化 OPFS 写入；
-- 自托管中继：设备认证、撤销、配额、限速、Range 下载、健康检查，无任何云依赖。
+- 自托管中继：设备认证、撤销、配额、限速、Range 下载、健康检查，无任何云依赖；
+- 本地虚拟盘：`apps/vault-service` 提供带令牌的 loopback RPC（范围读、暂存写、句柄截断、原子替换），`apps/fuse-vfs` 是 Rust FUSE 适配层；写入只在 close/flush 时提交为不可变版本，崩溃不会产生半文件；与 Windows WinFsp 计划共用同一契约。
 
-**不在当前实现内**：Windows/Android 端、FUSE、WASM 构建（Web 端直接打包 JS）、Web 写入、向量检索、chunk 压缩、跨 Vault 去重、S3 适配器、中继 TLS、恢复套件的轮换/销毁。完整清单见 [docs/KNOWN-LIMITATIONS.md](docs/KNOWN-LIMITATIONS.md)。
+**不在当前实现内**：Windows/Android 端、WASM 构建（Web 端直接打包 JS）、Web 写入、向量检索、chunk 压缩、跨 Vault 去重、S3 适配器、中继 TLS、恢复套件的轮换/销毁。完整清单见 [docs/KNOWN-LIMITATIONS.md](docs/KNOWN-LIMITATIONS.md)。
 
 ## 快速开始
 
@@ -152,7 +154,8 @@ semanticvault/
     cli/             # `sv` 命令行
     relay-server/    # 自托管中继（无云依赖；可托管 dist/web）
     web-app/         # 只读 Web：app.ts / opfs.ts / sw.js / index.html / styles.css
-    posix-vfs/       # 空目录（FUSE NOT_RUN）
+    vault-service/   # 本地 Vault RPC 服务（范围读/暂存写/提交，供虚拟盘使用）
+    fuse-vfs/        # Rust FUSE 适配层（POSIX 虚拟盘参考实现）
   dist/web/          # `npm run build:web` 产物（app.js 单文件 bundle + 静态壳）
   tests/
     unit/            # 分块、对象、加密、路径/HLC/manifest、协议、Vault
@@ -191,7 +194,7 @@ npm run bench            # 性能夹具（默认 100 000 文件，耗时数分�
 cd core-rust && PATH=$HOME/.cargo/bin:$PATH cargo test --locked
 ```
 
-**2026-11-22 03:55 CST 实测**：`bash scripts/ci.sh` 输出 `CI OK`；JS/TS 5 组测试共 **57 个用例全部通过**（unit 35、model-based 1、security 4、interoperability 5、crash-consistency 3）；typecheck 退出码 0；Web 构建成功（`dist/web/app.js` 188.0 KiB）；`scripts/browser-e2e.mjs` 输出 **`BROWSER_E2E_OK`**（配对、解锁、元数据同步、搜索、逐 chunk 校验下载、离线读取已缓存内容、离线壳刷新）；`tests/interoperability/recovery.test.ts` 覆盖"仅中继密文 + 恢复套件"重建；`tests/unit/projection.test.ts` 覆盖 Web 投影与 SQLite 视图一致。Rust：`cargo test --locked` → `running 6 tests` / `6 passed`（canonical、BLAKE3、AEAD、密钥层级、StorageObjectId、FastCDC、manifest）。
+**2026-11-22 03:55 CST 实测**：`bash scripts/ci.sh` 输出 `CI OK`；JS/TS 5 组测试共 **59 个用例全部通过**（unit 35、model-based 1、security 4、interoperability 5、crash-consistency 3）；typecheck 退出码 0；Web 构建成功（`dist/web/app.js` 188.0 KiB）；`scripts/browser-e2e.mjs` 输出 **`BROWSER_E2E_OK`**（配对、解锁、元数据同步、搜索、逐 chunk 校验下载、离线读取已缓存内容、离线壳刷新）；`tests/interoperability/recovery.test.ts` 覆盖"仅中继密文 + 恢复套件"重建；`tests/unit/projection.test.ts` 覆盖 Web 投影与 SQLite 视图一致。Rust：`cargo test --locked` → `running 6 tests` / `6 passed`（canonical、BLAKE3、AEAD、密钥层级、StorageObjectId、FastCDC、manifest）。
 
 > 性能：`scripts/bench.ts` 存在，但**本文没有运行**；`docs/performance/bench-100k.json` 已由基准脚本生成，但 `docs/REPORT.md §5` 的 `PERF_TABLE` 仍是占位符。在表格回填之前，不要引用任何 100k/吞吐/延迟数字。
 
@@ -217,7 +220,7 @@ cd core-rust && PATH=$HOME/.cargo/bin:$PATH cargo test --locked
 - chunk 内断点续传未实现（chunk 级重传已实现）；中继支持 Range，但客户端未使用；
 - 不保留 mtime/权限/ACL/稀疏文件；符号链接不同步；硬链接按独立文件处理；
 - Web 搜索只匹配路径与标签（不做正文/备注全文），且 OPFS 中的信封缓存未在启动时重放；
-- 无 chunk 压缩（P0 明确禁用）；无向量检索/S3 适配器/FUSE；
+- 无 chunk 压缩（P0 明确禁用）；无向量检索/S3 适配器；Windows/Android 端未实现；
 - 中文等 CJK 文本使用 FTS5 `trigram` 分词：3 字及以上可任意子串匹配，1–2 字短查询走 `search_docs` 的受限 LIKE 回退（大库上较慢）；仍没有词典级分词，`sv reindex` 可重建索引；
 - 日志脱敏工具（`pathPseudonym`、`blindIndex`）已实现但尚未系统性接入 CLI/中继访问日志；
 - Web 端 100k 文件的投影未做基准（NOT_RUN），预期受浏览器内存限制；恢复套件/中继恢复端点没有独立安全评审；

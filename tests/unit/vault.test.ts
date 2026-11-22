@@ -307,3 +307,18 @@ test("paths: rename cannot move a file into its own path", async () => {
     (error: unknown) => error instanceof SvError && error.code === "NAME_CONFLICT",
   );
 });
+
+test("directories: root listing contains only direct children", async () => {
+  const { vault } = await newVault();
+  const source = makeTmpDir("sv-src-");
+  const { file } = writeFixture(source, "leaf.txt", 100, "root-listing");
+  await vault.importFile(file, { path: "top.txt" });
+  await vault.importFile(file, { path: "docs/nested.txt" });
+  await vault.mkdir("empty");
+  const root = vault.listDirectory("");
+  assert.deepEqual(root.directories, ["docs", "empty"]);
+  assert.deepEqual(root.files.map((entry) => entry.path), ["top.txt"]);
+  const docs = vault.listDirectory("docs");
+  assert.deepEqual(docs.files.map((entry) => entry.path), ["docs/nested.txt"]);
+  assert.deepEqual(docs.directories, []);
+});

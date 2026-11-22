@@ -173,7 +173,7 @@ conflictPath(path, deviceId, attempt=0):
 - 环境：Linux，Node v24.22.3，4 vCPU / 3.6 GiB RAM（本机）；
 - 已实测：`init` / `import`（文件与目录）/ `put` / `ls` / `stat` / `cat` / `mv` / `cp` / `rm` / `restore` / `versions` / `tag` / `note` / `relation` / `search` / `conflict` / `verify` / `gc` / `backup` / `restore-backup` / `relay attach|info` / `sync` / `device list|revoke|invite` / `pair request|grant|accept` / `recovery-kit` / `recover`；
 - 已实测的路径拒绝：`con`、`a/b:`、`../x`、`a//b`、`x\u0000y`、256 字节段、超长路径（`tests/unit/model.test.ts`）；
-- **没有**实现 FUSE/POSIX VFS，所以"Linux 桌面挂载"也是 NOT_RUN；CLI 是唯一的 Linux 入口；
+- Linux 桌面挂载：**已实现**（`apps/vault-service` + `apps/fuse-vfs`，真实 FUSE 挂载测试）；Windows WinFsp 仍未实现，CLI 仍是脚本与运维入口；
 - `sv recovery-kit` / `sv recover` 已端到端实测（见 [recovery runbook](../runbooks/recovery.md#3-场景-b用恢复套件recovery-kit重建)）。
 
 ## 9. 未来扩展的兼容纪律

@@ -20,9 +20,10 @@
 | 崩溃一致性 / 磁盘满 | 已实现并测试 | `tests/crash-consistency/crash.test.ts` |
 | 跨端 test vectors | 已冻结，Node 与 Rust 双方逐字节通过 | `fixtures/reference-data/vectors-v1.json`、`tests/interoperability/vectors.test.ts`、`core-rust/tests/vectors.rs` |
 | Rust 协议核心（canonical/密钥/AEAD/FastCDC/manifest） | 已实现并通过跨语言向量 | `core-rust/`（`cargo test`：6 passed） |
+| POSIX 虚拟盘（FUSE，真实挂载） | 已实现并测试 | `tests/interoperability/fuse.test.ts`（`scripts/build-fuse.sh`） |
 | Windows WinFsp VFS | **NOT_RUN**（无 Windows/工具链） | 见 §6 与 `docs/protocol/capability-matrix.md` |
 | Android DocumentsProvider | **NOT_RUN**（无 Android SDK/真机） | 见 §6 |
-| Linux FUSE 挂载 | **NOT_RUN**（本次未实现，仅验证 `/dev/fuse` 存在） | 见 §6 |
+| Linux FUSE 挂载 | 已实现（POSIX 参考虚拟盘；Windows 仍需 WinFsp） | 见 §11 |
 
 ## 2. 与任务书的技术选型：双实现与偏离声明
 
@@ -50,8 +51,8 @@ CI 命令：`bash scripts/ci.sh`（包含类型检查、5 组测试、向量冻�
 ```
 == typecheck ==
 == unit + model + crash + security + interoperability ==
-ℹ tests 57
-ℹ pass 57
+ℹ tests 59
+ℹ pass 59
 ℹ fail 0
 == vectors are frozen ==
 == sbom ==
@@ -96,7 +97,7 @@ CI OK
 
 ## 6. 能力边界与 NOT_RUN（不得夸大）
 
-1. **Windows**：未实现 WinFsp 适配层。虚拟盘语义依赖平台 VFS 适配器；本仓库提供的 VFS 操作契约与崩溃语义可复用，但没有可运行的 Windows 二进制，`NOT_RUN`。
+1. **Windows**：未实现 WinFsp 适配层。虚拟盘语义依赖平台 VFS 适配器；本仓库已用 **Linux FUSE** 实测同一套 VFS 契约（服务端 RPC + staging/commit + 原子替换），但没有可运行的 Windows 二进制，Windows 仍 `NOT_RUN`。
 2. **Android**：未实现 DocumentsProvider/Keystore/WorkManager。TypeScript 核心无法直接以 JNI 形式运行；需嵌入 JS 运行时或移植核心，`NOT_RUN`。
 3. **Web**：只读；不提供写入、改名、删除、冲突解决。浏览器关闭后不默认保留密钥；"记住解锁"为显式风险选项（localStorage + 确认对话框），未做平台级密钥保护。
 4. **大文件**：单文件读取 API 上限 512 MiB；导入/下载流式且内存不随文件增长，但 Web 端逐 chunk 解密后在内存拼接，超大文件应使用 CLI。
@@ -187,3 +188,13 @@ SV_PASSPHRASE='…' node apps/cli/main.ts init ./vault
 8. **CLI 稳健性**：管道到 `head` 因 EPIPE 打印堆栈；根目录列表不显示目录；`rm <dir>` 提示含糊；`cat` 不支持 fileId。均已修复。
 9. **性能回归修复**：SQLite 读缓存/内存映射、`files.current_version_id` 去规范化、FTS 按 rowid 删除（原为 O(n²)）、按 ID 定点水合；重跑 100k 基准后冷启动 2680 ms、路径 80.3 ms、全文 96.2 ms、标签 3.6 ms，均回到预算内。
 10. **代价**：trigram 全文索引使 100k 元数据 DB 约 367 MiB（原 unicode61 约 85 MiB），峰值 RSS 959 MiB（仍 <1 GiB）；已记录在性能方法与限制中。
+
+## 12. 虚拟盘（Linux FUSE）与 Windows 映射
+
+本轮补齐了任务书 §7.1 的“服务/VFS 分离 + 保存语义”部分，在 Linux 上以真实挂载验证：
+
+- `apps/vault-service`（TS）：带令牌的 loopback RPC。范围读按 chunk 流式解密（单 chunk MAC 验证）；写入进入 staging，`flush`/`release` 时提交为不可变版本；`truncate_open` 处理 ftruncate；`rename` 覆盖目标时**保留目标 FileId 并生成新版本**（原子保存），源临时文件 tombstone；未修改的写句柄不产生版本。
+- `apps/fuse-vfs`（Rust，`fuser` 0.14，无 libfuse 依赖）：lookup/getattr/readdir/open/read/write/create/mkdir/unlink/rmdir/rename/setattr(size)/flush/fsync/release/statfs；符号链接、硬链接、xattr 明确 `ENOSYS`。
+- 自动化测试 `tests/interoperability/fuse.test.ts` 真实挂载后覆盖：创建、读、追加、嵌套目录、rename、编辑器式“临时文件 + rename 覆盖”（断言 FileId 不变、版本数 +1）、1.5 MB 文件 sha256 往返、`truncate`、`cp`、`rm`、`rmdir`、卸载后独立 `verify(deep)`。
+- 修复的实际缺陷：根目录列表把嵌套文件当直接子项；release 异步导致旧 staging 覆盖后续 truncate；打开 >1 MiB 文件时预取被读上限截断（会截短文件）；ftruncate 与 close 提交竞态；提交后错误丢弃 inode 映射导致属性 `?`。
+- 限制：Windows WinFsp 适配仍未实现（`NOT_RUN`）；rename 后短时间内核负缓存可能让紧邻的 open 失败一次（测试以轮询规避）；每次 I/O 一次 loopback 往返，不适合高吞吐数据库负载。

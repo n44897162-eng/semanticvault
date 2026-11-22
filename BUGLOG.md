@@ -32,7 +32,12 @@
 - [22. `keep_both` 未释放原路径](#22-keep_both-未释放原路径)
 - [23. 中文全文检索基本失效](#23-中文全文检索基本失效)
 - [24. Web 持久解锁离线为空 / 多标签通知未发送 / 修改时间过滤错误](#24-web-持久解锁离线为空--多标签通知未发送--修改时间过滤错误)
-- [25. 回归测试总表](#25-回归测试总表)
+- [25. 根目录列表把嵌套文件当直接子项](#25-根目录列表把嵌套文件当直接子项)
+- [26. FUSE release 异步提交覆盖后续截断](#26-fuse-release-异步提交覆盖后续截断)
+- [27. 打开 >1MiB 文件时预取被读上限截断](#27-打开-1mib-文件时预取被读上限截断)
+- [28. ftruncate 与 close 提交竞态 / 提交后 inode 失效 / launcher 路径错误](#28-ftruncate-与-close-提交竞态--提交后-inode-失效--launcher-路径错误)
+- [29. 原子替换丢失目标 FileId 与版本历史](#29-原子替换丢失目标-fileid-与版本历史)
+- [30. 回归测试总表](#30-回归测试总表)
 
 ## 1. manifest 重建时丢失 `created_by`
 
@@ -552,7 +557,66 @@ FTS5 `unicode61` 把整段中文当一个 token；用户按词/子串搜索无�
 **回归**
 `scripts/browser-e2e.mjs`（持久解锁 + 断网重载 + 离线下载）；`tests/unit/vault.test.ts` 搜索用例。
 
-## 25. 回归测试总表
+## 25. 根目录列表把嵌套文件当直接子项
+
+**症状**
+`listDirectory("")` 与 CLI `ls` 把 `docs/a.md` 当成根目录文件；FUSE 挂载后根目录出现不存在的 `a.md`/`n.txt`，属性全部是 `?`。
+
+**修复**
+根目录只返回 `path` 不含 `/` 的直接子项；新增单测锁定语义；FUSE 只按服务返回的 name 生成子路径。
+
+**回归**
+`tests/unit/vault.test.ts` → `directories: root listing contains only direct children`；`tests/interoperability/fuse.test.ts`。
+
+## 26. FUSE release 异步提交覆盖后续截断
+
+**症状**
+`cp` 大文件后立即 `truncate -s 100`，最终文件仍是旧大小；内核可在 close 返回后才投递 release。
+
+**修复**
+在 `flush`（close 同步路径）提交脏句柄；`release` 仅在句柄仍存在时兜底提交；未 dirty 的句柄在 flush 时保留 staging，避免“create 后立刻 FLUSH”导致后续 write EBADF。
+
+**回归**
+FUSE 集成测试（copy → truncate → 重新读取长度）。
+
+## 27. 打开 >1MiB 文件时预取被读上限截断
+
+**症状**
+以非 O_TRUNC 方式打开 1.5MB 文件再保存，文件被截成 1MiB（`readRange` 的 MAX_READ 上限被误用到 staging 预取）。
+
+**修复**
+`open_write` 改为按 chunk 流式复制完整基础版本（`copyVersionRangeToFile`），不再经过 FUSE 的单次读上限；`truncate` 同样流式复制。
+
+**回归**
+FUSE 集成测试的 1.5MB sha256 往返 + `vault.verify(deep)`。
+
+## 28. ftruncate 与 close 提交竞态 / 提交后 inode 失效 / launcher 路径错误
+
+**症状**
+- `truncate` 后立即 `stat` 仍显示旧尺寸；关闭时旧 staging 又提交；
+- 提交后目录项显示 `-?????????`，打开报 ENOENT；
+- 从任意目录启动 mount 脚本时找不到 Rust 二进制（用 CWD 解析）。
+
+**修复**
+- `truncate_open`：在内核传入的写句柄上截断 staging，close 时提交；
+- `setattr` 直接回复请求的 size（staging 尚未提交时）；
+- 提交后不再丢弃 inode 映射；launcher 用 `import.meta.dirname` 解析仓库根。
+
+**回归**
+FUSE 集成测试（truncate 后 stat/内容）、`scripts/build-fuse.sh` + launcher 路径。
+
+## 29. 原子替换丢失目标 FileId 与版本历史
+
+**症状**
+编辑器“写临时文件 → rename 覆盖”后，目标文件 FileId 变成临时文件的 id，旧历史挂在被 tombstone 的文件上。
+
+**修复**
+`replaceFile` 在目标存在时把源内容作为**目标文件的新版本**（复用 chunk、保留 FileId、parent=head），再 tombstone 源临时文件；目标不存在才走普通 rename。
+
+**回归**
+FUSE 集成测试断言 FileId 不变、版本数 +1。
+
+## 30. 回归测试总表
 
 | # | 问题 | 关键回归测试 |
 | --- | --- | --- |
@@ -580,6 +644,11 @@ FTS5 `unicode61` 把整段中文当一个 token；用户按词/子串搜索无�
 | 22 | keep_both 释放原路径 | 同上 |
 | 23 | CJK 全文检索 | `search: Chinese substring and multi-term queries...` |
 | 24 | Web 离线/多标签/时间过滤 | `scripts/browser-e2e.mjs`；搜索单测 |
+| 25 | 根目录列表 | `directories: root listing...`；FUSE 测试 |
+| 26 | release 覆盖截断 | `fuse: real mount...` |
+| 27 | 1MiB 预取截断 | 同上（1.5MB 往返） |
+| 28 | ftruncate/inode/launcher | 同上 |
+| 29 | 原子替换身份 | 同上（FileId/版本断言） |
 
 **复跑命令**（Node 24 需要 glob，不能用目录）：
 
@@ -591,4 +660,4 @@ node --test 'tests/interoperability/*.test.ts'
 node --test 'tests/crash-consistency/*.test.ts'
 ```
 
-2026-11-22 10:45 CST 全量结果：JS/TS **57/57 通过**；Rust `cargo test --locked` **6/6 通过**（两组命令见 README「测试」）。
+2026-11-22 11:35 CST 全量结果：JS/TS **59/59 通过**（含真实 FUSE 挂载）；Rust `cargo test --locked` **6/6 通过**（两组命令见 README「测试」）。

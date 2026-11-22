@@ -802,6 +802,99 @@ export class Vault {
    * one the most recent historical path is used so the file becomes reachable
    * again instead of being an invisible tombstone.
    */
+  /**
+   * POSIX rename-with-replace.  When the destination exists, the source content
+   * becomes a new version of the destination file (stable FileId + version
+   * history), then the source path/file is tombstoned.  This is the "temporary
+   * file + atomic replace" save pattern used by editors.
+   */
+  async replaceFile(fromPath: string, toPath: string): Promise<void> {
+    const from = normalizeVaultPath(fromPath);
+    const to = normalizeVaultPath(toPath);
+    if (pathKey(from) === pathKey(to)) return;
+    if (isInside(from, to)) throw new SvError("UNSUPPORTED_OPERATION", "cannot move a file into its own path");
+    const sourceEntry = this.entryByPath(from);
+    if (!sourceEntry) throw new SvError("NOT_FOUND", `no file at ${JSON.stringify(from)}`, { details: { fs_errno: "ENOENT" } });
+    if (this.isActiveDirectory(pathKey(to)) || this.hasDescendantPaths(pathKey(to))) {
+      throw new SvError("UNSUPPORTED_OPERATION", "destination is a directory", { details: { fs_errno: "EISDIR" } });
+    }
+    this.assertNamespaceAvailable(to, sourceEntry.fileId);
+    const targetRegistration = this.repository.activeRegistrations(pathKey(to))[0];
+    if (!targetRegistration) {
+      await this.rename(from, to);
+      return;
+    }
+    if (targetRegistration.fileId === sourceEntry.fileId) return;
+    const sourceVersionId = this.visibleVersionId(sourceEntry.fileId);
+    const sourceManifest = sourceVersionId ? this.repository.getManifest(sourceVersionId) : undefined;
+    if (!sourceVersionId || !sourceManifest) throw new SvError("CORRUPT_METADATA", "source version is missing its manifest");
+    const targetHeads = this.repository.headIds(targetRegistration.fileId);
+    const newManifest = buildManifest({
+      fileId: targetRegistration.fileId,
+      contentBlake3: sourceManifest.content_blake3,
+      size: sourceManifest.size,
+      chunker: sourceManifest.chunker,
+      chunks: sourceManifest.chunks.map((chunk) => ({
+        ordinal: chunk.ordinal,
+        chunkId: chunk.chunk_id,
+        plainSize: chunk.plain_size,
+        storedSize: chunk.stored_size,
+      })),
+      contentType: sourceManifest.content_type,
+      createdBy: this.device.deviceId,
+      parentVersionIds: targetHeads.length === 1 ? targetHeads : [],
+    });
+    this.database.tx(() => {
+      this.commitOp({
+        kind: "version.put",
+        file_id: targetRegistration.fileId,
+        version_id: newManifest.version_id,
+        parent_ids: newManifest.parent_version_ids,
+        size: newManifest.size,
+        content_blake3: newManifest.content_blake3,
+        content_type: newManifest.content_type,
+        chunker: newManifest.chunker,
+        chunks: newManifest.chunks.map((chunk) => ({ chunk_id: chunk.chunk_id, plain_size: chunk.plain_size })),
+      });
+      this.commitOp({ kind: "version.select", file_id: targetRegistration.fileId, version_id: newManifest.version_id });
+      for (const registration of this.repository.pathsOfFile(sourceEntry.fileId)) {
+        this.commitOp({ kind: "path.remove", file_id: sourceEntry.fileId, path: registration.path });
+      }
+      this.commitOp({ kind: "file.delete", file_id: sourceEntry.fileId, reason: "moved-over-destination" });
+    });
+    this.repository.queueIndexJob(targetRegistration.fileId, newManifest.version_id, this.clock());
+    await this.processIndexJobs();
+  }
+
+  /** Deletes an empty directory record; non-empty directories are refused. */
+  async rmdir(targetPath: string): Promise<void> {
+    const normalized = normalizeVaultPath(targetPath);
+    const key = pathKey(normalized);
+    const descendant = this.repository.db.get<{ x: number }>("SELECT 1 AS x FROM active_paths WHERE path_key LIKE ? LIMIT 1", `${key}/%`);
+    if (descendant) {
+      throw new SvError("UNSUPPORTED_OPERATION", "directory is not empty", { details: { fs_errno: "ENOTEMPTY" } });
+    }
+    if (this.repository.activeRegistrations(key)[0]) {
+      throw new SvError("UNSUPPORTED_OPERATION", "path is a file", { details: { fs_errno: "ENOTDIR" } });
+    }
+    const directory = this.repository.db.get("SELECT 1 AS x FROM directories WHERE path_key = ? AND deleted_hlc IS NULL", key);
+    if (!directory) throw new SvError("NOT_FOUND", "directory does not exist", { details: { fs_errno: "ENOENT" } });
+    this.commitOp({ kind: "directory.remove", path: normalized });
+  }
+
+  /** Commits a staged file (VFS write path) as a new immutable version. */
+  async commitStagingFile(stagingPath: string, targetPath: string, options: { contentType?: string; keepStaging?: boolean } = {}): Promise<ImportResult> {
+    const { createReadStream } = await import("node:fs");
+    const stream = createReadStream(stagingPath, { highWaterMark: 1024 * 1024 });
+    try {
+      return await this.writeFileAtPath(targetPath, stream as unknown as AsyncIterable<Uint8Array>, {
+        ...(options.contentType !== undefined ? { contentType: options.contentType } : {}),
+      });
+    } finally {
+      if (!options.keepStaging) await fs.rm(stagingPath, { force: true }).catch(() => undefined);
+    }
+  }
+
   restore(fileId: string, restorePath?: string): void {
     const file = this.repository.getFile(fileId);
     if (!file) throw new SvError("NOT_FOUND", `file ${fileId} does not exist`);
@@ -1176,7 +1269,7 @@ export class Vault {
     const allEntries = this.listEntries({ prefix: normalized, limit: 100_000 });
     const files = allEntries.filter((entry) => {
       if (!entry.path) return false;
-      if (normalized === "") return true;
+      if (normalized === "") return !entry.path.includes("/");
       return entry.path.startsWith(prefix) && !entry.path.slice(prefix.length).includes("/");
     });
     for (const entry of allEntries) {

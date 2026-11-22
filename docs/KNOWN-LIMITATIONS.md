@@ -26,7 +26,7 @@
 | A4a | Web 写入 / 导入 / 删除 / 冲突解决 | **未实现（NOT_RUN）** | P0 Web 只读；UI 没有创建/上传/重命名/删除/解决冲突入口 |
 | A4b | Web 浏览器矩阵 | **仅 Chromium headless** | 未在 Firefox/Safari/真实 GUI Chrome 上测试；OPFS 在这些浏览器上的行为未验证 |
 | A4c | Web WASM | **未实现（改用 JS bundle）** | `npm run build:web` 用 esbuild 打成单个 ES module（188.0 KiB），没有 `wasm32` 构建 |
-| A5 | FUSE / POSIX VFS | **未实现（NOT_RUN）** | `apps/posix-vfs/`、`core/vfs/` 为空；Linux 唯一入口是 CLI |
+| A5 | FUSE / POSIX VFS | **已实现并测试（Linux）** | `apps/vault-service/` + `apps/fuse-vfs/`（Rust，fuser）；`tests/interoperability/fuse.test.ts` 真实挂载覆盖编辑器式保存/原子替换/大文件/截断。Windows WinFsp 仍未实现 |
 | A6 | macOS | **未实现（NOT_RUN）** | 无任何 macOS 代码 |
 | A7 | Windows/Android 与 Web 的三端互操作 | **未实现（NOT_RUN）** | 目前只有 Node 进程之间、以及 Node↔浏览器（只读）的互操作；没有 Windows/Android 客户端 |
 | A7a | Rust↔JS 跨语言互操作 | **部分（仅向量）** | `core-rust/tests/vectors.rs` 读取同一份冻结向量并通过 6 项；但没有"TS 写 → Rust 读 Vault 目录"的端到端测试 |
@@ -142,4 +142,4 @@
 3. **B6 / B7**：中文检索体验；
 4. **A2 / A3 / A4a–A4c**：Windows/Android 端与 Web 写入，工作量最大；
 5. **C13 / C16 / D10**：安全工程化；
-6. 其余按路线图（压缩、向量、S3、FUSE）在 P1/P2 评估。
+6. 其余按路线图（压缩、向量、S3、Windows/Android 适配）在 P1/P2 评估。
