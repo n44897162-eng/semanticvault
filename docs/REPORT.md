@@ -54,8 +54,8 @@ CI 命令：`bash scripts/ci.sh`（包含类型检查、5 组测试、向量冻�
 ```
 == typecheck ==
 == unit + model + crash + security + interoperability ==
-ℹ tests 68
-ℹ pass 68
+ℹ tests 69
+ℹ pass 69
 ℹ fail 0
 == vectors are frozen ==
 == sbom ==
@@ -80,17 +80,17 @@ CI OK
 
 | 指标 | 实测 | 预算 | 结果 |
 | --- | ---: | ---: | :---: |
-| 冷却启动（100k 元数据，打开 + 首次全量列表 P95） | 3541 ms | 5000 ms | ✅ |
-| 路径检索 P95 | 46.1 ms | 200 ms | ✅ |
-| 全文检索（FTS5）P95 | 64.1 ms | 500 ms | ✅ |
-| 标签过滤 P95 | 4.8 ms | 200 ms | ✅ |
-| 中文短查询（2 字，LIKE 回退）P95 | 36.9 ms | 500 ms | ✅ |
-| 中文多词查询 P95 | 51.5 ms | 500 ms | ✅ |
-| 同步状态扫描（一次聚合） | 0.1 ms | — | ✅ |
+| 冷却启动（100k 元数据，打开 + 首次全量列表 P95） | 1791 ms | 5000 ms | ✅ |
+| 路径检索 P95 | 84.1 ms | 200 ms | ✅ |
+| 全文检索（FTS5）P95 | 97.4 ms | 500 ms | ✅ |
+| 标签过滤 P95 | 35 ms | 200 ms | ✅ |
+| 中文短查询（2 字，LIKE 回退）P95 | 73.2 ms | 500 ms | ✅ |
+| 中文多词查询 P95 | 93.3 ms | 500 ms | ✅ |
+| 同步状态扫描（一次聚合） | 0.7 ms | — | ✅ |
 | 64 MiB 导入吞吐（每 chunk fsync + 读回校验） | 6.5 MiB/s | 无硬预算，记录基线 | — |
-| 基准进程峰值 RSS | 968 MiB | < 1024 MiB | ✅ |
+| 基准进程峰值 RSS | 833 MiB | < 1024 MiB | ✅ |
 
-语料：100,000 个文件；seed 95334 ms；环境：Node v24.22.3、4 vCPU、961 MiB 进程 RSS（结果生成时）。
+语料：100,000 个文件；seed 97993 ms；环境：Node v24.22.3、4 vCPU、835 MiB 进程 RSS（结果生成时）。
 
 原始结果：[bench-100k.json](performance/bench-100k.json)。方法见 [performance/README.md](performance/README.md)。
 
@@ -191,7 +191,7 @@ SV_PASSPHRASE='…' node apps/cli/main.ts init ./vault
 6. **撤销传播**：离线执行 `device.revoke` 后，中继侧未收到撤销，被撤销设备仍可写。同步引擎现在在上传 revoke 操作后调用中继撤销接口。
 7. **修改时间过滤**：`--after/--before` 误用文件创建时间；改用可见版本的 HLC。
 8. **CLI 稳健性**：管道到 `head` 因 EPIPE 打印堆栈；根目录列表不显示目录；`rm <dir>` 提示含糊；`cat` 不支持 fileId。均已修复。
-9. **性能回归修复**：SQLite 读缓存/内存映射、`files.current_version_id` 去规范化、FTS 按 rowid 删除（原为 O(n²)）、按 ID 定点水合；重跑 100k 基准后冷启动 2680 ms、路径 80.3 ms、全文 96.2 ms、标签 3.6 ms，均回到预算内。
+9. **性能回归修复**：SQLite 读缓存/内存映射、`files.current_version_id` 去规范化、FTS 按 rowid 删除（原为 O(n²)）、按 ID 定点水合；当时（v7）100k 基准冷启动 2680 ms、路径 80.3 ms、全文 96.2 ms、标签 3.6 ms，均回到预算内；v8 进一步把冷启动降到 1791 ms（见 §16）。
 10. **代价**：trigram 全文索引使 100k 元数据 DB 约 367 MiB（原 unicode61 约 85 MiB），峰值 RSS 959 MiB（仍 <1 GiB）；已记录在性能方法与限制中。
 
 ## 12. 虚拟盘（Linux FUSE）与 Windows 映射
@@ -220,11 +220,26 @@ SV_PASSPHRASE='…' node apps/cli/main.ts init ./vault
 - **性能**：service `stat` 不再为每个属性查询触发全量目录列举；chunk 解密与版本布局加入有界 LRU；verify 的孤儿对象检查改为一次加载映射；短查询回退限制水合数量；新增中文短查询基准。
 - **测试**：修复 UUID 断言偶发失败（组内出现 `-4`）；新增服务句柄语义、未提交重命名覆盖、原子替换冲突等用例；当前 66/66。
 
-## 15. 第四轮审计补充
+## 15. 第四轮审计补充（v7）
 
 - 虚拟盘：`..` 的 inode 修正；目录重命名要求目标父目录存在并创建父链；服务端 `--relay` 打通 RemoteOnly 按需下载（真实中继测试）。
 - 句柄语义：O_RDWR 首次写前读、unlink 后 close 不复活、rename/目录 rename 跟踪未提交句柄、父路径为文件返回 ENOTDIR；新增 4 个服务测试 + FUSE 覆盖。
 - CLI：批量导入、`mv` 覆盖替换、`cat <fileId>`；README/BUGLOG 同步。
 - 性能：service stat 不再全量列目录；chunk/layout LRU；verify 孤儿检查一次加载映射；新增中文短查询基准（2 字 36.9 ms / 多词 51.5 ms）。
-- 基准（无并发干扰）：冷启动 3541 ms、路径 46.1 ms、全文 64.1 ms、标签 4.8 ms、CJK 36.9/51.5 ms、峰值 RSS 968 MiB；全部在预算内。
+- 基准（v7 时、无并发干扰）：冷启动 3541 ms、路径 46.1 ms、全文 64.1 ms、标签 4.8 ms、CJK 36.9/51.5 ms、峰值 RSS 968 MiB；全部在预算内。v8 后见 §16。
 - 说明：100k 冷启动余量约 1.5 s；RSS 接近 1 GiB，属本机 4 GiB 环境的实测边界，未用无限内存掩盖。
+
+## 16. 列表查询持久化（schema v8）与基准修复
+
+**问题**：100k 元数据全量列表每行都要做窗口（路径胜者）和聚合（chunk 统计），冷启动 3541 ms、峰值 RSS 968 MiB，贴近预算；基准自测还因逐文件刷新共享 chunk 统计出现 O(n²)（20k seed 210 s）。
+
+**改动**：
+- `path_winners` 表保存每个 path_key 的胜者；`files.display_path/display_path_key` 缓存文件可见路径。路径操作后增量维护，列表/前缀查询不再做窗口函数。
+- `files.current_total_chunks/current_present_chunks/current_pinned_chunks` 缓存当前版本统计；版本切换时一次计算，chunk 状态变化时按 chunk 批量 UPDATE。
+- 导入/apply 先插入位置再一次性计算版本统计，避免共享 chunk 触发逐文件刷新；基准脚本同样修正（此前未设置 current_version_id，列表实际是“无版本”状态）。
+- VaultDb 增加 prepared statement 缓存；关闭 SQLite mmap（映射页计入 RSS），cache 降到 16 MiB。
+- 基准新增 CJK 2 字/多词指标；`scripts/fill-report.mjs` 自动回填本表。
+
+**结果（100k，无并发）**：冷启动 **1791 ms**、路径 84.1 ms、全文 97.4 ms、标签 35 ms、CJK 73.2/93.3 ms、扫描 0.7 ms；峰值 RSS **833 MiB**；导入 6.5 MiB/s（fsync 基线）。DB 431 MiB（trigram 全文索引 + 影子表为主）。
+
+**回归**：`tests/unit/listing-cache.test.ts`（rename/sync/pin/冲突名下的缓存列）；`tests/unit/*` 全绿；真实 FUSE/服务/模型/崩溃/安全/互操作套件不变。

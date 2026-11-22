@@ -149,7 +149,7 @@ export function applyOperation(ctx: ApplyContext, input: ApplyInput): ApplyResul
         }));
         repo.insertChunks(chunks, op.version_id);
         repo.insertManifest(op.version_id, manifest);
-        repo.setCurrentVersionIfNewer(op.file_id, op.version_id);
+        repo.setCurrentVersionIfNewer(op.file_id, op.version_id, { refreshStats: false });
         // If the user resolved a conflict by choosing a branch, a new version on
         // that branch keeps the selection, so the dismissed branch does not
         // resurface as a fresh conflict.
@@ -167,7 +167,15 @@ export function applyOperation(ctx: ApplyContext, input: ApplyInput): ApplyResul
         for (const chunk of op.chunks) {
           const storageObjectId = ctx.storageObjectIdFor(chunk.chunk_id);
           const present = ctx.chunkPresent(chunk.chunk_id);
-          repo.setChunkLocation(chunk.chunk_id, ctx.localDeviceId, storageObjectId, present ? "present" : "remote", 0, present ? ctx.now : null);
+          repo.setChunkLocation(chunk.chunk_id, ctx.localDeviceId, storageObjectId, present ? "present" : "remote", 0, present ? ctx.now : null, {
+            refreshStats: false,
+          });
+        }
+        // Only the current version's counts belong on the file.  An older
+        // historical version may arrive after a newer one (sync ordering).
+        if (repo.currentVersionId(op.file_id) === op.version_id) {
+          const stats = repo.computeVersionStats(op.version_id);
+          repo.setFileStats(op.file_id, stats.total, stats.present, stats.pinned);
         }
         repo.queueIndexJob(op.file_id, op.version_id, ctx.now);
         effects.push("version.created");

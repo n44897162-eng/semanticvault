@@ -196,6 +196,7 @@ export class VaultService {
     switch (op) {
       case "stat": return this.stat(String(args.path ?? "/"));
       case "list": return this.list(String(args.path ?? "/"));
+      case "list_names": return this.listNames(vaultPath(args.path));
       case "mkdir": await this.vault.ensureDirectory(vaultPath(args.path)); return { ok: true };
       case "unlink": await this.unlink(vaultPath(args.path)); return { ok: true };
       case "rmdir": await this.vault.rmdir(vaultPath(args.path)); return { ok: true };
@@ -263,6 +264,20 @@ export class VaultService {
       if (handle.targetPath === target) handle.orphaned = true;
     }
     await this.vault.remove(target);
+  }
+
+  /** Name-only listing for the VFS adapter, including uncommitted creates. */
+  private listNames(target: string): { entries: { name: string; type: string; size: number }[] } {
+    const entries = this.vault.listNames(target).map((entry) => ({ name: entry.name, type: entry.type, size: entry.size }));
+    const existing = new Set(entries.map((entry) => entry.name));
+    for (const [pendingPath, handleId] of this.pendingCreates) {
+      if (dirname(pendingPath) !== target) continue;
+      const name = basename(pendingPath);
+      if (existing.has(name)) continue;
+      const handle = this.handles.get(handleId);
+      entries.push({ name, type: "file", size: handle?.size ?? 0 });
+    }
+    return { entries: entries.sort((left, right) => left.name.localeCompare(right.name)) };
   }
 
   private async renamePath(from: string, to: string): Promise<void> {

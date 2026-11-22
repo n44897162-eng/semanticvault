@@ -40,7 +40,8 @@
 - [30. 传输/检索/中继能力补全（续传、Web 全文、TLS）](#30-传输检索中继能力补全续传web-全文tls)
 - [31. 虚拟盘句柄语义、目录重命名、CLI/查询优化](#31-虚拟盘句柄语义目录重命名cli查询优化)
 - [32. 远程水合、目录重命名父路径与 `..` inode](#32-远程水合目录重命名父路径与--inode)
-- [33. 回归测试总表](#33-回归测试总表)
+- [33. 列表查询窗口/聚合与基准 O(n²)](#33-列表查询窗口聚合与基准-on²)
+- [34. 回归测试总表](#34-回归测试总表)
 
 ## 1. manifest 重建时丢失 `created_by`
 
@@ -672,7 +673,22 @@ FUSE 集成测试断言 FileId 不变、版本数 +1。
 **回归**
 `tests/interoperability/vault-service.test.ts` → `reading a remote-only file hydrates it from the relay`；`tests/unit/vault.test.ts` → `directories: rename moves the subtree and requires an existing parent`；FUSE 集成测试。
 
-## 33. 回归测试总表
+## 33. 列表查询窗口/聚合与基准 O(n²)
+
+**症状**
+- 100k 全量列表 3.5 s、峰值 RSS 968 MiB，接近预算；
+- 基准 seeding 在 v8 维护逻辑下退化到 O(n²)（共享 chunk 每次刷新全量文件统计）。
+
+**修复**
+- schema v8：`path_winners` + `files.display_path/display_path_key` + `current_*_chunks` 缓存列；路径/版本/chunk 写入时增量维护，列表改为单表 join。
+- 版本导入一次 `computeVersionStats` 写缓存；共享 chunk 的下载/固定才做批量 UPDATE。
+- VaultDb prepared statement 缓存；关闭 mmap、cache 16 MiB（映射页计入 RSS）。
+- 基准脚本修正：设置 current_version_id/统计，避免 O(n²) 与“无版本”假数据。
+
+**回归**
+`tests/unit/listing-cache.test.ts`；`scripts/bench.ts`（100k 冷启动 1791 ms / RSS 833 MiB）。
+
+## 34. 回归测试总表
 
 | # | 问题 | 关键回归测试 |
 | --- | --- | --- |
@@ -708,6 +724,7 @@ FUSE 集成测试断言 FileId 不变、版本数 +1。
 | 30 | 续传/Web 全文/TLS | `object downloads resume...`；`optional TLS...`；浏览器 E2E |
 | 31 | 句柄/目录/替换/CLI/查询 | `vault service: O_RDWR...`、`unlink while open...`、`rename while open...`、FUSE 测试、`atomic replace refuses...` |
 | 32 | 远程水合/目录父路径/`..` | `reading a remote-only file...`、`directories: rename moves...`、FUSE 测试 |
+| 33 | 缓存列/基准 O(n²) | `listing-cache: path and chunk stats...`；`scripts/bench.ts` |
 
 **复跑命令**（Node 24 需要 glob，不能用目录）：
 
@@ -719,4 +736,4 @@ node --test 'tests/interoperability/*.test.ts'
 node --test 'tests/crash-consistency/*.test.ts'
 ```
 
-2026-11-22 12:50 CST 全量结果：JS/TS **68/68 通过**（含真实 FUSE 挂载、服务句柄语义/远程水合、续传、TLS）；Rust `cargo test --locked` **6/6 通过**（两组命令见 README「测试」）。
+2026-11-22 13:55 CST 全量结果：JS/TS **69/69 通过**（含真实 FUSE 挂载、服务句柄语义/远程水合、续传、TLS）；Rust `cargo test --locked` **6/6 通过**（两组命令见 README「测试」）。

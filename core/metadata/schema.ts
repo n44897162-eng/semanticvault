@@ -346,6 +346,37 @@ CREATE TABLE search_index_map (
 CREATE INDEX search_docs_path ON search_docs(path);
 `;
 
+const M8 = `
+ALTER TABLE files ADD COLUMN display_path TEXT;
+ALTER TABLE files ADD COLUMN display_path_key TEXT;
+ALTER TABLE files ADD COLUMN current_total_chunks INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE files ADD COLUMN current_present_chunks INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE files ADD COLUMN current_pinned_chunks INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE path_winners (
+  path_key TEXT PRIMARY KEY,
+  path     TEXT NOT NULL,
+  file_id  TEXT NOT NULL,
+  hlc      TEXT NOT NULL
+) STRICT;
+CREATE INDEX path_winners_by_file ON path_winners(file_id, hlc);
+
+INSERT INTO path_winners (path_key, path, file_id, hlc)
+SELECT path_key, path, file_id, hlc FROM (
+  SELECT path_key, path, file_id, hlc,
+         ROW_NUMBER() OVER (PARTITION BY path_key ORDER BY hlc DESC, op_id DESC) AS rn
+  FROM active_paths
+) WHERE rn = 1;
+
+UPDATE files SET display_path_key = (
+  SELECT pw.path_key FROM path_winners pw WHERE pw.file_id = files.file_id ORDER BY pw.hlc DESC, pw.path_key LIMIT 1
+);
+UPDATE files SET display_path = (
+  SELECT pw.path FROM path_winners pw WHERE pw.file_id = files.file_id ORDER BY pw.hlc DESC, pw.path_key LIMIT 1
+);
+CREATE INDEX files_display_path ON files(display_path_key);
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, name: "initial", sql: M1 },
   { version: 2, name: "directories-and-selection", sql: M2 },
@@ -354,5 +385,6 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 5, name: "fts-rowid-map", sql: M5 },
   { version: 6, name: "current-version-column", sql: M6 },
   { version: 7, name: "trigram-fulltext", sql: M7 },
+  { version: 8, name: "path-winners-and-file-stats", sql: M8 },
 ];
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;

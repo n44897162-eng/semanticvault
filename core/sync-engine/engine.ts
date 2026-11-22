@@ -52,6 +52,7 @@ export interface SyncEngineOptions {
   readonly opBatchSize?: number;
   readonly fetchBatchSize?: number;
   readonly maxPhaseIterations?: number;
+  readonly downloadConcurrency?: number;
   readonly now?: () => number;
   readonly onPhase?: (phase: SyncPhase) => void;
 }
@@ -70,6 +71,7 @@ export class SyncEngine {
       opBatchSize: options.opBatchSize ?? 100,
       fetchBatchSize: options.fetchBatchSize ?? 200,
       maxPhaseIterations: options.maxPhaseIterations ?? 32,
+      downloadConcurrency: Math.max(1, Math.min(8, options.downloadConcurrency ?? 4)),
       now: options.now ?? (() => Date.now()),
       ...(options.onPhase ? { onPhase: options.onPhase } : {}),
     };
@@ -405,27 +407,40 @@ export class SyncEngine {
     if (!versionId) throw new SvError("NOT_FOUND", "file has no versions");
     const manifest = this.vault.repo.getManifest(versionId);
     if (!manifest) throw new SvError("CORRUPT_METADATA", "manifest is missing");
-    let downloaded = 0;
-    let missing = 0;
+    const pending: { chunkId: string; storageObjectId: string }[] = [];
     for (const chunk of manifest.chunks) {
       const location = this.vault.repo.chunkState(chunk.chunk_id, this.vault.deviceId);
       if (!location) continue;
       if (location.state === "present" && this.vault.objects.chunkPresentSync(chunk.chunk_id)) continue;
-      let sealed: Uint8Array;
-      try {
-        sealed = await this.transport.getObject(location.storage_object_id);
-      } catch (error) {
-        if (isSvError(error) && error.code === "NOT_FOUND") {
-          missing++;
-          continue;
-        }
-        throw error;
-      }
-      // Verify + adopt only if MAC and plaintext hash match (quarantine semantics).
-      await this.vault.objects.putCiphertext(chunk.chunk_id, location.storage_object_id, sealed);
-      this.vault.repo.markChunkPresent(chunk.chunk_id, this.vault.deviceId, this.options.now());
-      downloaded++;
+      pending.push({ chunkId: chunk.chunk_id, storageObjectId: location.storage_object_id });
     }
+    let downloaded = 0;
+    let missing = 0;
+    let firstError: unknown = null;
+    let cursor = 0;
+    const worker = async (): Promise<void> => {
+      for (;;) {
+        if (firstError) return;
+        const index = cursor++;
+        if (index >= pending.length) return;
+        const item = pending[index]!;
+        try {
+          const sealed = await this.transport.getObject(item.storageObjectId);
+          await this.vault.objects.putCiphertext(item.chunkId, item.storageObjectId, sealed);
+          this.vault.repo.markChunkPresent(item.chunkId, this.vault.deviceId, this.options.now());
+          downloaded++;
+        } catch (error) {
+          if (isSvError(error) && error.code === "NOT_FOUND") {
+            missing++;
+            continue;
+          }
+          firstError = error;
+          return;
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(this.options.downloadConcurrency, pending.length || 1) }, () => worker()));
+    if (firstError) throw firstError;
     if (missing > 0) {
       throw new SvError("DEPENDENCY_MISSING", `${missing} chunk(s) are missing from the relay`, {
         hint: "运行完整性检查；可能需要从持有该内容的设备重新上传。",

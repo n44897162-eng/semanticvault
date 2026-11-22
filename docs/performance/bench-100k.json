@@ -1,39 +1,39 @@
 {
-  "generated_at": "2026-11-22T04:46:08.746Z",
+  "generated_at": "2026-11-22T05:52:56.982Z",
   "environment": {
     "node": "v24.22.3",
     "platform": "linux",
     "arch": "x64",
     "cpus": 4,
-    "rss_limit_mb": 961
+    "process_rss_mb": 835
   },
   "corpus": {
     "files": 100000,
-    "seed_ms": 95334
+    "seed_ms": 97993
   },
   "budgets": {
-    "cold_start_p95_ms": 3541,
-    "open_ms": 129,
-    "list_p95_ms": 3412,
-    "db_bytes": 366841856,
+    "cold_start_p95_ms": 1791,
+    "open_ms": 90,
+    "list_p95_ms": 1701,
+    "db_bytes": 431063040,
     "wal_bytes": 0,
     "cold_start_budget_ms": 5000,
-    "path_search_p95_ms": 46.1,
+    "path_search_p95_ms": 84.1,
     "path_search_budget_ms": 200,
-    "fulltext_p95_ms": 64.1,
+    "fulltext_p95_ms": 97.4,
     "fulltext_budget_ms": 500,
-    "tag_query_p95_ms": 4.8,
-    "cjk_short_p95_ms": 36.9,
-    "cjk_multi_p95_ms": 51.5,
-    "metadata_scan_ms": 0.1
+    "tag_query_p95_ms": 35,
+    "cjk_short_p95_ms": 73.2,
+    "cjk_multi_p95_ms": 93.3,
+    "metadata_scan_ms": 0.7
   },
   "import": {
     "file_bytes": 67108864,
     "chunk_count": 67108864,
-    "elapsed_ms": 9834,
+    "elapsed_ms": 9852,
     "throughput_mib_s": 6.5,
-    "rss_delta_mb": 7,
-    "peak_rss_mb": 968
+    "rss_delta_mb": -1,
+    "peak_rss_mb": 833
   },
   "objects": 1,
   "checks": {

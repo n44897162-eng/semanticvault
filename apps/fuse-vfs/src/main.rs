@@ -20,7 +20,7 @@ use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::os::unix::ffi::OsStrExt;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const TTL: Duration = Duration::from_secs(1);
 
@@ -141,6 +141,7 @@ struct VaultFs {
     next_ino: u64,
     handles: HashMap<u64, Handle>,
     next_fh: u64,
+    dir_cache: HashMap<String, (Instant, Vec<(u64, FileType, String)>)>,
 }
 
 fn path_join(parent: &str, name: &str) -> String {
@@ -170,7 +171,7 @@ impl VaultFs {
         let mut path_to_ino = HashMap::new();
         ino_to_path.insert(1, "/".to_string());
         path_to_ino.insert("/".to_string(), 1);
-        Self { client, ino_to_path, path_to_ino, next_ino: 2, handles: HashMap::new(), next_fh: 1 }
+        Self { client, ino_to_path, path_to_ino, next_ino: 2, handles: HashMap::new(), next_fh: 1, dir_cache: HashMap::new() }
     }
 
     fn ino_for(&mut self, path: &str) -> u64 {
@@ -255,7 +256,10 @@ impl VaultFs {
 }
 
 impl Filesystem for VaultFs {
-    fn init(&mut self, _req: &Request<'_>, _config: &mut KernelConfig) -> Result<(), libc::c_int> {
+    fn init(&mut self, _req: &Request<'_>, config: &mut KernelConfig) -> Result<(), libc::c_int> {
+        // Larger transfers amortize the loopback RPC; the service caps reads.
+        let _ = config.set_max_write(1024 * 1024);
+        let _ = config.set_max_readahead(1024 * 1024);
         Ok(())
     }
 
@@ -288,36 +292,49 @@ impl Filesystem for VaultFs {
             reply.error(ENOENT);
             return;
         };
-        let listing = match self.client.rpc("list", json!({ "path": path })) {
-            Ok(value) => value,
-            Err(error) => return Self::reply_errno(|errno| reply.error(errno), error),
+        let cached = self.dir_cache.get(&path).cloned();
+        let cached = match cached {
+            Some((stamp, rows)) if stamp.elapsed() < Duration::from_secs(1) => Some(rows),
+            _ => None,
         };
-        let entries = listing.get("entries").and_then(Value::as_array).cloned().unwrap_or_default();
-        let parent_path = if path == "/" { "/".to_string() } else {
-            let trimmed = path.trim_end_matches('/');
-            match trimmed.rfind('/') {
-                Some(0) | None => "/".to_string(),
-                Some(index) => trimmed[..index].to_string(),
+        let rows: Vec<(u64, FileType, String)> = if let Some(rows) = cached {
+            rows
+        } else {
+            let listing = match self.client.rpc("list_names", json!({ "path": path })) {
+                Ok(value) => value,
+                Err(error) => return Self::reply_errno(|errno| reply.error(errno), error),
+            };
+            let entries = listing.get("entries").and_then(Value::as_array).cloned().unwrap_or_default();
+            let parent_path = if path == "/" { "/".to_string() } else {
+                let trimmed = path.trim_end_matches('/');
+                match trimmed.rfind('/') {
+                    Some(0) | None => "/".to_string(),
+                    Some(index) => trimmed[..index].to_string(),
+                }
+            };
+            let parent_ino = self.ino_for(&parent_path);
+            let mut rows: Vec<(u64, FileType, String)> = vec![
+                (ino, FileType::Directory, ".".to_string()),
+                (parent_ino, FileType::Directory, "..".to_string()),
+            ];
+            for entry in entries {
+                let name = entry.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                if name.is_empty() { continue; }
+                let kind = if entry.get("type").and_then(Value::as_str) == Some("dir") { FileType::Directory } else { FileType::RegularFile };
+                let child = path_join(&path, &name);
+                let child_ino = self.ino_for(&child);
+                rows.push((child_ino, kind, name));
             }
+            self.dir_cache.insert(path.clone(), (Instant::now(), rows.clone()));
+            rows
         };
-        let parent_ino = self.ino_for(&parent_path);
-        let mut rows: Vec<(u64, FileType, String)> = vec![
-            (ino, FileType::Directory, ".".to_string()),
-            (parent_ino, FileType::Directory, "..".to_string()),
-        ];
-        for entry in entries {
-            let name = entry.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-            let kind = if entry.get("type").and_then(Value::as_str) == Some("dir") { FileType::Directory } else { FileType::RegularFile };
-            let child = path_join(&path, &name);
-            let child_ino = self.ino_for(&child);
-            rows.push((child_ino, kind, name));
-        }
-        for (index, (child_ino, kind, name)) in rows.iter().enumerate().skip(offset as usize) {
+        for (index, (child_ino, kind, name)) in rows.iter().enumerate().skip(offset.max(0) as usize) {
             if reply.add(*child_ino, (index + 1) as i64, *kind, name) {
                 break;
             }
         }
         reply.ok();
+        return;
     }
 
     fn open(&mut self, _req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
@@ -406,6 +423,7 @@ impl Filesystem for VaultFs {
         };
         let name = String::from_utf8_lossy(name.as_bytes()).to_string();
         let path = path_join(&parent_path, &name);
+        self.dir_cache.clear();
         match self.open_write(&path, true) {
             Ok(fh) => {
                 eprintln!("CREATE {path:?} fh={fh}");
@@ -440,6 +458,7 @@ impl Filesystem for VaultFs {
         };
         let name = String::from_utf8_lossy(name.as_bytes()).to_string();
         let path = path_join(&parent_path, &name);
+        self.dir_cache.clear();
         match self.client.rpc("mkdir", json!({ "path": path })) {
             Ok(_) => match self.stat_path(&path) {
                 Ok((_ino, attr)) => reply.entry(&TTL, &attr, 0),
@@ -456,6 +475,7 @@ impl Filesystem for VaultFs {
         };
         let name = String::from_utf8_lossy(name.as_bytes()).to_string();
         let path = path_join(&parent_path, &name);
+        self.dir_cache.clear();
         match self.client.rpc("unlink", json!({ "path": path })) {
             Ok(_) => {
                 self.forget_subtree(&path);
@@ -472,6 +492,7 @@ impl Filesystem for VaultFs {
         };
         let name = String::from_utf8_lossy(name.as_bytes()).to_string();
         let path = path_join(&parent_path, &name);
+        self.dir_cache.clear();
         match self.client.rpc("rmdir", json!({ "path": path })) {
             Ok(_) => {
                 self.forget_subtree(&path);
@@ -497,6 +518,7 @@ impl Filesystem for VaultFs {
         };
         let from = path_join(&parent_path, &String::from_utf8_lossy(name.as_bytes()));
         let to = path_join(&new_parent_path, &String::from_utf8_lossy(newname.as_bytes()));
+        self.dir_cache.clear();
         match self.client.rpc("rename", json!({ "from": from, "to": to })) {
             Ok(_) => {
                 self.forget_subtree(&from);

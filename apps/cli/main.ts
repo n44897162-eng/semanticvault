@@ -297,13 +297,28 @@ async function main(): Promise<void> {
           const engine = new SyncEngine(vault, relayFor(vault, relayUrl));
           await engine.ensureLocalContent(fileId);
         }
-        const bytes = await vault.readFile(fileId);
         const out = flag(args, "--out");
+        let written = 0;
         if (out) {
-          await fsp.writeFile(out, bytes);
-          process.stderr.write(`wrote ${bytes.length} bytes to ${out}\n`);
+          // Stream to a temp file and rename on success: no partial output file.
+          const temp = `${out}.${process.pid}.tmp`;
+          const handle = await fsp.open(temp, "w", 0o600);
+          try {
+            for await (const chunk of vault.readStream(fileId)) {
+              await handle.write(chunk);
+              written += chunk.length;
+            }
+            await handle.sync();
+          } finally {
+            await handle.close();
+          }
+          await fsp.rename(temp, out);
+          process.stderr.write(`wrote ${written} bytes to ${out}\n`);
         } else {
-          process.stdout.write(bytes);
+          for await (const chunk of vault.readStream(fileId)) {
+            process.stdout.write(chunk);
+            written += chunk.length;
+          }
         }
       });
       return;

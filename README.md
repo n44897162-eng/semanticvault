@@ -49,7 +49,7 @@
 - 路径规则（Windows 可移植性约束）、大小写不敏感唯一性、确定性冲突名；
 - HLC 混合逻辑时钟（抗时钟回拨，编码后可按字典序比较）；
 - 签名操作信封、每设备 `prev` 哈希链、中继请求签名 + 时间窗 + nonce 防重放；
-- SQLite（`node:sqlite`）schema v7、事务化迁移（v6 增加 `files.current_version_id`；v7 将全文索引改为 trigram 并新增 `search_docs` 影子表）、迁移校验和、升级前备份、新版库拒绝打开；
+- SQLite（`node:sqlite`）schema v8、事务化迁移（v6 `files.current_version_id`；v7 trigram 全文索引；v8 `path_winners` 与文件缓存统计列，去掉列表查询的窗口/聚合）、迁移校验和、升级前备份、新版库拒绝打开；
 - 同步状态机 `DISCOVER → … → ACK_CURSOR`，依赖缺失进 `pending_ops`、游标仅越过已持久化操作；
 - 全文检索（FTS5，白名单文本类型，索引可重建）、结构化过滤；
 - 完整性检查（`sv verify`）、GC（宽限期 + 引用/固定保护）、备份与从备份恢复；
@@ -195,7 +195,7 @@ npm run bench            # 性能夹具（默认 100 000 文件，耗时数分�
 cd core-rust && PATH=$HOME/.cargo/bin:$PATH cargo test --locked
 ```
 
-**2026-11-22 03:55 CST 实测**：`bash scripts/ci.sh` 输出 `CI OK`；JS/TS 5 组测试共 **68 个用例全部通过**（unit 35、model-based 1、security 4、interoperability 5、crash-consistency 3）；typecheck 退出码 0；Web 构建成功（`dist/web/app.js` 188.0 KiB）；`scripts/browser-e2e.mjs` 输出 **`BROWSER_E2E_OK`**（配对、解锁、元数据同步、搜索、逐 chunk 校验下载、离线读取已缓存内容、离线壳刷新）；`tests/interoperability/recovery.test.ts` 覆盖"仅中继密文 + 恢复套件"重建；`tests/unit/projection.test.ts` 覆盖 Web 投影与 SQLite 视图一致。Rust：`cargo test --locked` → `running 6 tests` / `6 passed`（canonical、BLAKE3、AEAD、密钥层级、StorageObjectId、FastCDC、manifest）。
+**2026-11-22 03:55 CST 实测**：`bash scripts/ci.sh` 输出 `CI OK`；JS/TS 5 组测试共 **69 个用例全部通过**（unit 35、model-based 1、security 4、interoperability 5、crash-consistency 3）；typecheck 退出码 0；Web 构建成功（`dist/web/app.js` 188.0 KiB）；`scripts/browser-e2e.mjs` 输出 **`BROWSER_E2E_OK`**（配对、解锁、元数据同步、搜索、逐 chunk 校验下载、离线读取已缓存内容、离线壳刷新）；`tests/interoperability/recovery.test.ts` 覆盖"仅中继密文 + 恢复套件"重建；`tests/unit/projection.test.ts` 覆盖 Web 投影与 SQLite 视图一致。Rust：`cargo test --locked` → `running 6 tests` / `6 passed`（canonical、BLAKE3、AEAD、密钥层级、StorageObjectId、FastCDC、manifest）。
 
 > 性能：`scripts/bench.ts` 存在，但**本文没有运行**；`docs/performance/bench-100k.json` 已由基准脚本生成，但 `docs/REPORT.md §5` 的 `PERF_TABLE` 仍是占位符。在表格回填之前，不要引用任何 100k/吞吐/延迟数字。
 

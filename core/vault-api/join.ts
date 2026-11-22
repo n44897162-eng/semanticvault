@@ -76,6 +76,7 @@ export async function bootstrapVault(options: JoinOptions): Promise<Bootstrapped
   const repo = new Repo(db);
   db.tx(() => {
     repo.setMeta("vault_id", options.vaultId);
+    repo.setMeta("device_id", device.deviceId);
     repo.setMeta("format_version", "1");
     repo.setMeta("created_at", String(config.created_at));
     repo.setMeta("chunker", canonicalJson(chunker as unknown as Record<string, unknown>));

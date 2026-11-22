@@ -210,6 +210,7 @@ export class Vault {
     this.device = init.device;
     this.database = init.db;
     this.repository = new Repo(init.db);
+    this.repository.setLocalDevice(init.device.deviceId);
     this.chunker = init.chunker;
     this.clock = init.clock;
     this.objectStore = new ObjectStore({
@@ -267,6 +268,7 @@ export class Vault {
     });
     db.tx(() => {
       vault.repository.setMeta("vault_id", vaultId);
+      vault.repository.setMeta("device_id", device.deviceId);
       vault.repository.setMeta("format_version", String(VAULT_FORMAT_VERSION));
       vault.repository.setMeta("created_at", String(config.created_at));
       vault.repository.setMeta("chunker", canonicalJson(vault.chunker as unknown as Record<string, unknown>));
@@ -352,6 +354,11 @@ export class Vault {
     if (storedVaultId !== config.vault_id) {
       db.close();
       throw new SvError("CORRUPT_METADATA", "vault database belongs to a different vault");
+    }
+    if (!vault.repository.getMeta("device_id")) {
+      // Upgraded from schema < v8: the cached chunk counts were device-agnostic.
+      vault.repository.setMeta("device_id", device.deviceId);
+      vault.repository.recomputeAllFileStats(device.deviceId);
     }
     await vault.objectStore.init();
     return vault;
@@ -945,7 +952,10 @@ export class Vault {
       throw new SvError("UNSUPPORTED_OPERATION", "path is a file", { details: { fs_errno: "ENOTDIR" } });
     }
     const directory = this.repository.db.get("SELECT 1 AS x FROM directories WHERE path_key = ? AND deleted_hlc IS NULL", key);
-    if (!directory) throw new SvError("NOT_FOUND", "directory does not exist", { details: { fs_errno: "ENOENT" } });
+    // A directory that only exists implicitly (derived from child files) has no
+    // row; after its last child moved away it is already gone, so rmdir is a
+    // no-op rather than ENOENT for the VFS layer.
+    if (!directory) return;
     this.commitOp({ kind: "directory.remove", path: normalized });
   }
 
@@ -1130,35 +1140,20 @@ export class Vault {
 
   // ---------------------------------------------------------------- queries
   private static readonly ENTRY_SELECT = `
-    WITH ranked AS (
-      SELECT file_id, path, path_key, hlc,
-             ROW_NUMBER() OVER (PARTITION BY path_key ORDER BY hlc DESC, op_id DESC) AS rn
-      FROM active_paths
-    ),
-    tag_agg AS (
+    WITH tag_agg AS (
       SELECT file_id, GROUP_CONCAT(tag, char(31)) AS tag_list FROM tags GROUP BY file_id
     ),
     conflict_agg AS (
       SELECT file_id, COUNT(*) AS n FROM conflicts WHERE resolved_hlc IS NULL GROUP BY file_id
-    ),
-    stats AS (
-      SELECT vc.version_id AS version_id,
-             COUNT(*) AS total,
-             SUM(CASE WHEN l.state = 'present' THEN 1 ELSE 0 END) AS present,
-             MAX(COALESCE(l.pinned, 0)) AS pinned
-      FROM version_chunks vc
-      LEFT JOIN chunk_locations l ON l.chunk_id = vc.chunk_id AND l.device_id = ?
-      GROUP BY vc.version_id
     )
     SELECT f.file_id, f.current_version_id AS version_id, v.size, v.content_blake3, v.created_hlc AS version_hlc,
-           f.content_type, f.created_hlc, f.deleted_hlc, r.path,
-           t.tag_list, COALESCE(st.total, 0) AS total_chunks, COALESCE(st.present, 0) AS present_chunks,
-           COALESCE(st.pinned, 0) AS pinned_chunks, COALESCE(ca.n, 0) AS open_conflicts
+           f.content_type, f.created_hlc, f.deleted_hlc, f.display_path AS path,
+           t.tag_list, f.current_total_chunks AS total_chunks,
+           f.current_present_chunks AS present_chunks, f.current_pinned_chunks AS pinned_chunks,
+           COALESCE(ca.n, 0) AS open_conflicts
     FROM files f
     LEFT JOIN file_versions v ON v.version_id = f.current_version_id
-    LEFT JOIN ranked r ON r.file_id = f.file_id AND r.rn = 1
     LEFT JOIN tag_agg t ON t.file_id = f.file_id
-    LEFT JOIN stats st ON st.version_id = f.current_version_id
     LEFT JOIN conflict_agg ca ON ca.file_id = f.file_id`;
 
   private entryFromRow(row: {
@@ -1197,10 +1192,9 @@ export class Vault {
     const rows = this.repository.db.all<EntryRow>(
       `${Vault.ENTRY_SELECT}
        WHERE (? = 1 OR f.deleted_hlc IS NULL)
-         AND (? = '' OR r.path_key LIKE ?)
-       ORDER BY COALESCE(r.path, f.file_id)
+         AND (? = '' OR f.display_path_key LIKE ?)
+       ORDER BY COALESCE(f.display_path, f.file_id)
        LIMIT ? OFFSET ?`,
-      this.device.deviceId,
       options.includeDeleted ? 1 : 0,
       prefixKey,
       prefixKey === "" ? "" : `${prefixKey}/%`,
@@ -1238,76 +1232,27 @@ export class Vault {
   /** Targeted hydration: correlated lookups only for the requested ids. */
   private entriesForFileIds(fileIds: readonly string[], includeDeleted = true): FileEntry[] {
     if (fileIds.length === 0) return [];
-    type TargetRow = {
-      file_id: string; version_id: string | null; size: number | null; content_type: string;
-      content_blake3: string | null; created_hlc: string; deleted_hlc: string | null;
-      tag_list: string | null; total_chunks: number; present_chunks: number; pinned_chunks: number; open_conflicts: number;
-      version_hlc: string | null;
-    };
+    type EntryRow = Parameters<Vault["entryFromRow"]>[0];
     const entries = new Map<string, FileEntry>();
     for (let start = 0; start < fileIds.length; start += 400) {
       const chunk = fileIds.slice(start, start + 400);
       const placeholders = chunk.map(() => "?").join(",");
-      const rows = this.repository.db.all<TargetRow>(
-        `SELECT f.file_id, f.current_version_id AS version_id, v.size, v.content_blake3, v.created_hlc AS version_hlc,
-                f.content_type, f.created_hlc, f.deleted_hlc,
-                (SELECT GROUP_CONCAT(t.tag, char(31)) FROM tags t WHERE t.file_id = f.file_id) AS tag_list,
-                (SELECT COUNT(*) FROM version_chunks vc WHERE vc.version_id = f.current_version_id) AS total_chunks,
-                (SELECT COUNT(*) FROM version_chunks vc
-                   JOIN chunk_locations l ON l.chunk_id = vc.chunk_id AND l.device_id = ?
-                 WHERE vc.version_id = f.current_version_id AND l.state = 'present') AS present_chunks,
-                (SELECT MAX(COALESCE(l.pinned, 0)) FROM version_chunks vc
-                   LEFT JOIN chunk_locations l ON l.chunk_id = vc.chunk_id AND l.device_id = ?
-                 WHERE vc.version_id = f.current_version_id) AS pinned_chunks,
-                (SELECT COUNT(*) FROM conflicts c WHERE c.file_id = f.file_id AND c.resolved_hlc IS NULL) AS open_conflicts
-         FROM files f
-         LEFT JOIN file_versions v ON v.version_id = f.current_version_id
-         WHERE f.file_id IN (${placeholders}) ${includeDeleted ? "" : "AND f.deleted_hlc IS NULL"}`,
-        this.device.deviceId,
-        this.device.deviceId,
+      const rows = this.repository.db.all<EntryRow>(
+        `${Vault.ENTRY_SELECT} WHERE f.file_id IN (${placeholders}) ${includeDeleted ? "" : "AND f.deleted_hlc IS NULL"}`,
         ...chunk,
       );
-      for (const row of rows) {
-        const total = Number(row.total_chunks);
-        const present = Number(row.present_chunks);
-        const status: LocalAvailability = total === 0 ? "local" : present === 0 ? "remote" : present < total ? "partial" : "local";
-        entries.set(row.file_id, {
-          fileId: row.file_id,
-          versionId: row.version_id ?? "",
-          path: null,
-          size: Number(row.size ?? 0),
-          contentType: row.content_type,
-          contentBlake3: row.content_blake3 ?? "",
-          tags: row.tag_list === null || row.tag_list === "" ? [] : row.tag_list.split(String.fromCharCode(31)),
-          status,
-          pinned: Number(row.pinned_chunks) === 1,
-          deleted: row.deleted_hlc !== null,
-          hasConflict: Number(row.open_conflicts) > 0,
-          createdHlc: row.created_hlc,
-          modifiedHlc: row.version_hlc ?? row.created_hlc,
-        });
-      }
-      const pathRows = this.repository.db.all<{
-        file_id: string; path: string; path_key: string; hlc: string; competitors: number; max_hlc: string | null; device_id: string;
-      }>(
-        `SELECT po.file_id, po.path, po.path_key, po.hlc, po.device_id,
-                (SELECT COUNT(DISTINCT p2.file_id) FROM active_paths p2 WHERE p2.path_key = po.path_key) AS competitors,
-                (SELECT MAX(p3.hlc) FROM active_paths p3 WHERE p3.path_key = po.path_key) AS max_hlc
-         FROM active_paths po WHERE po.file_id IN (${placeholders})`,
-        ...chunk,
-      );
-      for (const row of pathRows) {
-        const entry = entries.get(row.file_id);
-        if (!entry) continue;
-        const winner = Number(row.competitors) <= 1 || row.max_hlc === null || row.hlc >= row.max_hlc;
-        const path = winner ? row.path : entry.path ?? conflictPath(row.path, row.device_id);
-        entries.set(row.file_id, { ...entry, path });
-      }
+      for (const row of rows) entries.set(row.file_id, this.entryFromRow(row));
     }
     const out: FileEntry[] = [];
     for (const id of fileIds) {
       const entry = entries.get(id);
-      if (entry) out.push(entry);
+      if (!entry) continue;
+      if (entry.path === null) {
+        const resolved = this.repository.displayPathFor(id);
+        out.push(resolved === null ? entry : { ...entry, path: resolved });
+      } else {
+        out.push(entry);
+      }
     }
     return out;
   }
@@ -1318,6 +1263,49 @@ export class Vault {
     const registration = this.repository.activeRegistrations(pathKey(normalized))[0];
     if (!registration) return null;
     return this.entriesForFileIds([registration.fileId])[0] ?? null;
+  }
+
+  /** Lightweight listing for VFS adapters: names and kinds only. */
+  listNames(targetPath: string): { name: string; type: "file" | "dir"; size: number }[] {
+    this.assertUnlocked();
+    const normalized = targetPath === "" ? "" : normalizeVaultPath(targetPath);
+    const prefix = normalized === "" ? "" : `${normalized}/`;
+    const prefixKey = normalized === "" ? "" : `${pathKey(normalized)}/%`;
+    const out = new Map<string, { name: string; type: "file" | "dir"; size: number }>();
+    const rows = this.repository.db.all<{ display_path: string; size: number | null }>(
+      `SELECT f.display_path AS display_path, v.size AS size
+       FROM files f LEFT JOIN file_versions v ON v.version_id = f.current_version_id
+       WHERE f.deleted_hlc IS NULL AND f.display_path IS NOT NULL
+         AND (? = '' OR f.display_path_key LIKE ?)`,
+      normalized === "" ? "" : pathKey(normalized),
+      prefixKey,
+    );
+    for (const row of rows) {
+      if (!row.display_path) continue;
+      const relative = normalized === "" ? row.display_path : row.display_path.slice(prefix.length);
+      if (relative === "" || relative.includes("/")) continue;
+      out.set(relative, { name: relative, type: "file", size: Number(row.size ?? 0) });
+    }
+    const dirs = this.repository.db.all<{ path: string }>(
+      "SELECT path FROM directories WHERE deleted_hlc IS NULL AND (? = '' OR path_key LIKE ?)",
+      normalized === "" ? "" : pathKey(normalized),
+      prefixKey,
+    );
+    for (const row of dirs) {
+      const relative = normalized === "" ? row.path : row.path.slice(prefix.length);
+      if (relative === "" || relative.includes("/")) continue;
+      out.set(relative, { name: relative, type: "dir", size: 0 });
+    }
+    // Derived directories: from the direct children of every listed path.
+    for (const row of rows) {
+      if (!row.display_path) continue;
+      const relative = normalized === "" ? row.display_path : row.display_path.slice(prefix.length);
+      const slash = relative.indexOf("/");
+      if (slash <= 0) continue;
+      const name = relative.slice(0, slash);
+      if (!out.has(name)) out.set(name, { name, type: "dir", size: 0 });
+    }
+    return [...out.values()].sort((left, right) => left.name.localeCompare(right.name));
   }
 
   listDirectory(targetPath: string): { directories: string[]; files: FileEntry[] } {

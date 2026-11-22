@@ -70,9 +70,134 @@ const BODY_EXCERPT_BYTES = 256 * 1024; // indexed text cap per version
 
 export class Repo {
   readonly db: VaultDb;
+  private localDeviceId: string | null = null;
 
   constructor(db: VaultDb) {
     this.db = db;
+  }
+
+  /** Set by the Vault so cache columns can be maintained for this device only. */
+  setLocalDevice(deviceId: string): void {
+    this.localDeviceId = deviceId;
+  }
+
+  localDevice(): string | null {
+    return this.localDeviceId;
+  }
+
+  /** Recomputes the persisted display path/first-path winner for one path key. */
+  refreshPathWinner(pathKeyValue: string): string | null {
+    const before = this.db.get<{ file_id: string }>("SELECT file_id FROM path_winners WHERE path_key = ?", pathKeyValue)?.file_id ?? null;
+    const winner = this.activeRegistrations(pathKeyValue)[0];
+    if (winner) {
+      this.db.run(
+        "INSERT INTO path_winners (path_key, path, file_id, hlc) VALUES (?, ?, ?, ?) ON CONFLICT(path_key) DO UPDATE SET path = excluded.path, file_id = excluded.file_id, hlc = excluded.hlc",
+        pathKeyValue,
+        winner.path,
+        winner.fileId,
+        winner.hlc,
+      );
+    } else {
+      this.db.run("DELETE FROM path_winners WHERE path_key = ?", pathKeyValue);
+    }
+    const affected = new Set<string>();
+    if (before) affected.add(before);
+    if (winner) affected.add(winner.fileId);
+    for (const fileId of affected) this.refreshFileDisplayPath(fileId);
+    return winner?.fileId ?? null;
+  }
+
+  /** A file's visible path is its winning registration with the highest HLC. */
+  refreshFileDisplayPath(fileId: string): void {
+    const row = this.db.get<{ path: string; path_key: string }>(
+      "SELECT path, path_key FROM path_winners WHERE file_id = ? ORDER BY hlc DESC, path_key DESC LIMIT 1",
+      fileId,
+    );
+    this.db.run("UPDATE files SET display_path = ?, display_path_key = ? WHERE file_id = ?", row?.path ?? null, row?.path_key ?? null, fileId);
+  }
+
+  /** Sets cached chunk counts directly when the caller already knows them. */
+  setFileStats(fileId: string, total: number, present: number, pinned: number): void {
+    this.db.run("UPDATE files SET current_total_chunks = ?, current_present_chunks = ?, current_pinned_chunks = ? WHERE file_id = ?", total, present, pinned, fileId);
+  }
+
+  /** One query for total/present/pinned of a version on this device. */
+  computeVersionStats(versionId: string): { total: number; present: number; pinned: number } {
+    const device = this.localDeviceId;
+    const row = this.db.get<{ total: number; present: number; pinned: number }>(
+      `SELECT COUNT(*) AS total,
+              SUM(CASE WHEN l.state = 'present' THEN 1 ELSE 0 END) AS present,
+              SUM(CASE WHEN l.pinned = 1 THEN 1 ELSE 0 END) AS pinned
+       FROM version_chunks vc
+       LEFT JOIN chunk_locations l ON l.chunk_id = vc.chunk_id AND l.device_id = ?
+       WHERE vc.version_id = ?`,
+      device,
+      versionId,
+    );
+    return { total: Number(row?.total ?? 0), present: Number(row?.present ?? 0), pinned: Number(row?.pinned ?? 0) };
+  }
+
+  /** Recomputes cached chunk counts for the file's current version. */
+  refreshFileStats(fileId: string): void {
+    const device = this.localDeviceId;
+    if (!device) return;
+    this.db.run(
+      `UPDATE files SET
+         current_total_chunks = (SELECT COUNT(*) FROM version_chunks vc WHERE vc.version_id = files.current_version_id),
+         current_present_chunks = (SELECT COUNT(*) FROM version_chunks vc
+           JOIN chunk_locations l ON l.chunk_id = vc.chunk_id AND l.device_id = ?
+           WHERE vc.version_id = files.current_version_id AND l.state = 'present'),
+         current_pinned_chunks = (SELECT COUNT(*) FROM version_chunks vc
+           JOIN chunk_locations l ON l.chunk_id = vc.chunk_id AND l.device_id = ?
+           WHERE vc.version_id = files.current_version_id AND l.pinned = 1)
+       WHERE file_id = ?`,
+      device,
+      device,
+      fileId,
+    );
+  }
+
+  refreshStatsForChunk(chunkId: string): void {
+    const device = this.localDeviceId;
+    if (!device) return;
+    this.db.run(
+      `UPDATE files SET
+         current_total_chunks = (SELECT COUNT(*) FROM version_chunks vc WHERE vc.version_id = files.current_version_id),
+         current_present_chunks = (SELECT COUNT(*) FROM version_chunks vc
+           JOIN chunk_locations l ON l.chunk_id = vc.chunk_id AND l.device_id = ?
+           WHERE vc.version_id = files.current_version_id AND l.state = 'present'),
+         current_pinned_chunks = (SELECT COUNT(*) FROM version_chunks vc
+           JOIN chunk_locations l ON l.chunk_id = vc.chunk_id AND l.device_id = ?
+           WHERE vc.version_id = files.current_version_id AND l.pinned = 1)
+       WHERE current_version_id IN (SELECT version_id FROM version_chunks WHERE chunk_id = ?)`,
+      device,
+      device,
+      chunkId,
+    );
+  }
+
+  /** One-time repair for databases upgraded to v8 (device id was not stored). */
+  recomputeAllFileStats(deviceId: string): void {
+    this.localDeviceId = deviceId;
+    this.db.run(
+      `UPDATE files SET
+         current_total_chunks = (SELECT COUNT(*) FROM version_chunks vc WHERE vc.version_id = files.current_version_id),
+         current_present_chunks = (SELECT COUNT(*) FROM version_chunks vc
+           JOIN chunk_locations l ON l.chunk_id = vc.chunk_id AND l.device_id = ?
+           WHERE vc.version_id = files.current_version_id AND l.state = 'present'),
+         current_pinned_chunks = (SELECT COUNT(*) FROM version_chunks vc
+           JOIN chunk_locations l ON l.chunk_id = vc.chunk_id AND l.device_id = ?
+           WHERE vc.version_id = files.current_version_id AND l.pinned = 1)`,
+      deviceId,
+      deviceId,
+    );
+    this.db.run(
+      `UPDATE files SET display_path_key = (
+         SELECT pw.path_key FROM path_winners pw WHERE pw.file_id = files.file_id ORDER BY pw.hlc DESC, pw.path_key LIMIT 1
+       ), display_path = (
+         SELECT pw.path FROM path_winners pw WHERE pw.file_id = files.file_id ORDER BY pw.hlc DESC, pw.path_key LIMIT 1
+       )`,
+    );
   }
 
   // ---------------------------------------------------------------- meta
@@ -189,21 +314,24 @@ export class Repo {
   }
 
   /** Keeps the denormalized current version in sync (newest head or explicit selection). */
-  setCurrentVersionIfNewer(fileId: string, versionId: string): void {
+  setCurrentVersionIfNewer(fileId: string, versionId: string, options: { refreshStats?: boolean } = {}): void {
     const currentId = this.currentVersionId(fileId);
     if (!currentId) {
       this.db.run("UPDATE files SET current_version_id = ? WHERE file_id = ?", versionId, fileId);
+      if (options.refreshStats ?? true) this.refreshFileStats(fileId);
       return;
     }
     const current = this.db.get<{ created_hlc: string }>("SELECT created_hlc FROM file_versions WHERE version_id = ?", currentId);
     const next = this.db.get<{ created_hlc: string }>("SELECT created_hlc FROM file_versions WHERE version_id = ?", versionId);
     if (!current || (next && next.created_hlc > current.created_hlc)) {
       this.db.run("UPDATE files SET current_version_id = ? WHERE file_id = ?", versionId, fileId);
+      if (options.refreshStats ?? true) this.refreshFileStats(fileId);
     }
   }
 
   setCurrentVersion(fileId: string, versionId: string): void {
     this.db.run("UPDATE files SET current_version_id = ? WHERE file_id = ?", versionId, fileId);
+    this.refreshFileStats(fileId);
   }
 
   headIds(fileId: string): string[] {
@@ -275,7 +403,15 @@ export class Repo {
       .map((r) => ({ ordinal: Number(r.ordinal), chunk_id: r.chunk_id, plain_size: Number(r.plain_size), stored_size: Number(r.stored_size) }));
   }
 
-  setChunkLocation(chunkId: string, deviceId: string, storageObjectId: string, state: "present" | "remote" | "quarantine", pinned = 0, verifiedAt: number | null = null): void {
+  setChunkLocation(
+    chunkId: string,
+    deviceId: string,
+    storageObjectId: string,
+    state: "present" | "remote" | "quarantine",
+    pinned = 0,
+    verifiedAt: number | null = null,
+    options: { refreshStats?: boolean } = {},
+  ): void {
     this.db.run(
       `INSERT INTO chunk_locations (chunk_id, device_id, storage_object_id, state, pinned, verified_at)
        VALUES (?, ?, ?, ?, ?, ?)
@@ -287,6 +423,7 @@ export class Repo {
       pinned,
       verifiedAt,
     );
+    if ((options.refreshStats ?? true) && deviceId === this.localDeviceId) this.refreshStatsForChunk(chunkId);
   }
 
   chunkState(chunkId: string, deviceId: string): { state: string; storage_object_id: string } | undefined {
@@ -330,6 +467,7 @@ export class Repo {
 
   markChunkPresent(chunkId: string, deviceId: string, at: number): void {
     this.db.run("UPDATE chunk_locations SET state = 'present', verified_at = ? WHERE chunk_id = ? AND device_id = ?", at, chunkId, deviceId);
+    if (deviceId === this.localDeviceId) this.refreshStatsForChunk(chunkId);
   }
 
   pinnedFileIds(): string[] {
@@ -344,6 +482,7 @@ export class Repo {
 
   setPinned(chunkId: string, deviceId: string, pinned: boolean): void {
     this.db.run("UPDATE chunk_locations SET pinned = ? WHERE chunk_id = ? AND device_id = ?", pinned ? 1 : 0, chunkId, deviceId);
+    if (deviceId === this.localDeviceId) this.refreshStatsForChunk(chunkId);
   }
 
   isPinned(chunkId: string, deviceId: string): boolean {
@@ -365,6 +504,7 @@ export class Repo {
       entry.seq,
       entry.recordedAt,
     );
+    this.refreshPathWinner(pathKey(entry.path));
   }
 
   activeRegistrations(pathKeyValue: string): PathEntry[] {
@@ -813,7 +953,9 @@ export class Repo {
   }
 
   markChunkRemote(storageObjectId: string): void {
+    const rows = this.db.all<{ chunk_id: string }>("SELECT chunk_id FROM chunk_locations WHERE storage_object_id = ? AND state = 'present'", storageObjectId);
     this.db.run("UPDATE chunk_locations SET state = 'remote' WHERE storage_object_id = ? AND state = 'present'", storageObjectId);
+    for (const row of rows) this.refreshStatsForChunk(row.chunk_id);
   }
 
   stats(): { files: number; versions: number; chunks: number; ops: number; conflicts: number; devices: number; bytes: number } {

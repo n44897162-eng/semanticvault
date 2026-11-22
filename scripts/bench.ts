@@ -72,7 +72,9 @@ try {
         });
         vault.repo.insertManifest(manifest.version_id, manifest);
         vault.repo.insertChunks([{ ordinal: 0, chunk_id: chunkId, plain_size: chunkPlain.length, stored_size: chunkPlain.length + 41 }], manifest.version_id);
-        vault.repo.setChunkLocation(chunkId, deviceId, stored.storageObjectId, "present", 0, Date.now());
+        vault.repo.setCurrentVersionIfNewer(fileId, manifest.version_id, { refreshStats: false });
+        vault.repo.setChunkLocation(chunkId, deviceId, stored.storageObjectId, "present", 0, Date.now(), { refreshStats: false });
+        vault.repo.setFileStats(fileId, 1, 1, 0);
         vault.repo.indexDocument({ fileId, versionId: manifest.version_id, path: p, name: `file-${i}.md`, body, contentType: "text/markdown" });
         if (i % 3 === 0) vault.repo.db.run("INSERT OR IGNORE INTO tags (file_id, tag) VALUES (?, ?)", fileId, tagsPool[i % tagsPool.length]!);
         void blake3Bytes;

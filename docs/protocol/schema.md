@@ -1,4 +1,4 @@
-# SQLite 元数据 schema 说明（schema v7）
+# SQLite 元数据 schema 说明（schema v8）
 
 > 本文逐表说明**写入者、事务边界、恢复方式与不变量**。表结构以 `core/metadata/schema.ts` 为准；迁移策略与备份见 [ADR-0004](../adr/0004-sqlite-schema-and-migrations.md)；查询层在 `core/metadata/repo.ts`。
 >
@@ -29,7 +29,7 @@
 
 ## 1. 迁移与元信息
 
-迁移序列（v1–v7）：`initial`、`directories-and-selection`、`object-upload-tracking`、`pending-op-diagnostics`、`fts-rowid-map`（+ `conflicts_by_file`/`files_by_deleted` 索引）、`current-version-column`（`files.current_version_id` + 回填 + `files_current_version` 索引）、`trigram-fulltext`（重建 `search_index` 为 trigram、新增 `search_docs`、重建 `search_index_map`）。
+迁移序列（v1–v8）：`initial`、`directories-and-selection`、`object-upload-tracking`、`pending-op-diagnostics`、`fts-rowid-map`（+ `conflicts_by_file`/`files_by_deleted` 索引）、`current-version-column`（`files.current_version_id` + 回填 + `files_current_version` 索引）、`trigram-fulltext`（重建 `search_index` 为 trigram、新增 `search_docs`、重建 `search_index_map`）、`path-winners-and-file-stats`（`files.display_path/display_path_key/current_*_chunks` 与 `path_winners`，列表查询去掉窗口与聚合）。
 
 ### `schema_migrations`
 
@@ -86,6 +86,8 @@
 | `created_hlc` / `created_device` | 创建因果信息 |
 | `deleted_hlc` / `deleted_device` / `deleted_reason` | 删除 tombstone（软删除） |
 | `current_version_id` TEXT | **v6 新增**：去规范化的"当前可见版本"，用于列表/检索避免每行窗口函数 |
+| `display_path` / `display_path_key` | **v8 新增**：当前可见路径与大小写无关键；列表/前缀查询直接使用 |
+| `current_total_chunks` / `current_present_chunks` / `current_pinned_chunks` | **v8 新增**：当前版本在本设备的分块统计，列表避免每行聚合 |
 
 - **写入者**：`applyOperation` 的 `file.create`（仅当不存在）、`file.delete`（`markDeleted` + `tombstones`）、`file.restore`（`clearDeleted`）；`current_version_id` 由 `setCurrentVersionIfNewer`（新版本按 `created_hlc` 比较）与 `setCurrentVersion`（`version.select`）维护。
 - **事务边界**：与对应操作日志、路径/标签变更同一事务。
@@ -418,6 +420,10 @@
 - **不变量**：未解决冲突不会因再次同步而消失；`upsertConflict` 只更新未解决行；解决动作本身是一条 `conflict.resolve` 操作（可审计）。
 
 ## 9. 索引与检索
+
+### `path_winners`（v8）
+
+每个 `path_key` 当前胜出的注册（路径冲突时只有一个胜者）。`insertPathOp` 后由 `Repo.refreshPathWinner` 维护；文件侧 `display_path` 取该文件所有胜出路径中 HLC 最大者。冲突失败方无 `display_path`，由上层生成确定性冲突名。
 
 ### `search_index_map`（v5）
 

@@ -20,6 +20,7 @@ export class VaultDb {
   readonly db: DatabaseSync;
   readonly dbPath: string;
   private txDepth = 0;
+  private readonly statements = new Map<string, import("node:sqlite").StatementSync>();
 
   private constructor(db: DatabaseSync, dbPath: string) {
     this.db = db;
@@ -58,8 +59,10 @@ export class VaultDb {
     this.db.exec("PRAGMA temp_store = MEMORY");
     // Metadata browsing touches several tables repeatedly; a 32 MiB page cache
     // and a read-only mmap keep 100k-file listings off the disk hot path.
-    this.db.exec("PRAGMA cache_size = -32768");
-    this.db.exec("PRAGMA mmap_size = 268435456");
+    this.db.exec("PRAGMA cache_size = -16384");
+    // No mmap: mapped pages count toward RSS and made 100k listings exceed the
+    // 1 GiB memory budget on the 4 GiB reference host.
+    this.db.exec("PRAGMA mmap_size = 0");
   }
 
   private migrate(backupDir: string | undefined, now: () => number): void {
@@ -78,6 +81,7 @@ export class VaultDb {
         hint: "用更新版本的 SemanticVault 打开；旧版本拒绝写入以避免破坏数据。",
       });
     }
+    this.statements.clear();
     for (const migration of MIGRATIONS) {
       const checksum = blake3Hex(migration.sql);
       const recorded = applied.get(migration.version);
@@ -149,17 +153,31 @@ export class VaultDb {
     this.db.exec(sql);
   }
 
+  /** Prepared statements are expensive; cache them per SQL text. */
+  private statement(sql: string): import("node:sqlite").StatementSync {
+    let cached = this.statements.get(sql);
+    if (!cached) {
+      cached = this.db.prepare(sql);
+      this.statements.set(sql, cached);
+    }
+    return cached;
+  }
+
+  clearStatementCache(): void {
+    this.statements.clear();
+  }
+
   run(sql: string, ...params: (string | number | null | Uint8Array)[]): { changes: number; lastInsertRowid: number } {
-    const result = this.db.prepare(sql).run(...params);
+    const result = this.statement(sql).run(...params);
     return { changes: Number(result.changes), lastInsertRowid: Number(result.lastInsertRowid) };
   }
 
   get<T>(sql: string, ...params: (string | number | null | Uint8Array)[]): T | undefined {
-    return this.db.prepare(sql).get(...params) as T | undefined;
+    return this.statement(sql).get(...params) as T | undefined;
   }
 
   all<T>(sql: string, ...params: (string | number | null | Uint8Array)[]): T[] {
-    return this.db.prepare(sql).all(...params) as T[];
+    return this.statement(sql).all(...params) as T[];
   }
 
   /** Consistent snapshot for backups; caller owns the resulting file. */
@@ -170,6 +188,7 @@ export class VaultDb {
   }
 
   close(): void {
+    this.statements.clear();
     if (this.txDepth > 0) {
       try {
         this.db.exec("ROLLBACK");
