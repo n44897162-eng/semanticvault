@@ -20,6 +20,8 @@
 | `path_search_p95_ms` | `search({text: "folder-N/file-M.md"})` 60 次 P95（路径 LIKE + 结果水合） |
 | `fulltext_p95_ms` | FTS5 关键词查询 60 次 P95 |
 | `tag_query_p95_ms` | 单标签过滤 60 次 P95（先 SQL 取候选，再定点水合） |
+| `cjk_short_p95_ms` | 2 字中文查询（trigram 无法覆盖，走 `search_docs` LIKE）40 次 P95 |
+| `cjk_multi_p95_ms` | 多词中文 AND 查询 40 次 P95 |
 | `metadata_scan_ms` | 对 `chunk_locations` 的全量状态聚合（同步状态扫描） |
 | `import.throughput_mib_s` | 64 MiB 文件导入：FastCDC + BLAKE3 + XChaCha20-Poly1305 + 每 chunk `fsync` + 读回校验 |
 

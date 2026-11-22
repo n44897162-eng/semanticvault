@@ -130,7 +130,6 @@ fn parse_error(bytes: &[u8]) -> ServiceError {
 
 struct Handle {
     service: String,
-    path: String,
     writable: bool,
     dirty: bool,
 }
@@ -203,7 +202,7 @@ impl VaultFs {
         }
     }
 
-    fn attr_for(&mut self, path: &str, stat: &Value, ino: u64) -> FileAttr {
+    fn attr_for(&mut self, _path: &str, stat: &Value, ino: u64) -> FileAttr {
         let is_dir = stat.get("type").and_then(Value::as_str) == Some("dir");
         let size = stat.get("size").and_then(Value::as_u64).unwrap_or(0);
         let mtime_ms = stat.get("mtime_ms").and_then(Value::as_u64).unwrap_or(0);
@@ -250,7 +249,7 @@ impl VaultFs {
             .to_string();
         let fh = self.next_fh;
         self.next_fh += 1;
-        self.handles.insert(fh, Handle { service, path: path.to_string(), writable: true, dirty: false });
+        self.handles.insert(fh, Handle { service, writable: true, dirty: false });
         Ok(fh)
     }
 }
@@ -294,9 +293,17 @@ impl Filesystem for VaultFs {
             Err(error) => return Self::reply_errno(|errno| reply.error(errno), error),
         };
         let entries = listing.get("entries").and_then(Value::as_array).cloned().unwrap_or_default();
+        let parent_path = if path == "/" { "/".to_string() } else {
+            let trimmed = path.trim_end_matches('/');
+            match trimmed.rfind('/') {
+                Some(0) | None => "/".to_string(),
+                Some(index) => trimmed[..index].to_string(),
+            }
+        };
+        let parent_ino = self.ino_for(&parent_path);
         let mut rows: Vec<(u64, FileType, String)> = vec![
             (ino, FileType::Directory, ".".to_string()),
-            (ino, FileType::Directory, "..".to_string()),
+            (parent_ino, FileType::Directory, "..".to_string()),
         ];
         for entry in entries {
             let name = entry.get("name").and_then(Value::as_str).unwrap_or("").to_string();

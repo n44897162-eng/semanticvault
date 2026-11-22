@@ -37,10 +37,9 @@ if (!fs.existsSync(binary)) {
   process.exit(69);
 }
 
-const serviceArgs = [path.join(repoRoot, "apps/vault-service/main.ts"), "--dir", vaultDir];
 const relayUrl = arg("--relay");
+const serviceArgs = [path.join(repoRoot, "apps/vault-service/main.ts"), "--dir", vaultDir, ...(relayUrl ? ["--relay", relayUrl] : [])];
 const serviceEnv: NodeJS.ProcessEnv = { ...process.env };
-if (relayUrl) serviceEnv.SV_RELAY_URL = relayUrl;
 const service = spawn(process.execPath, serviceArgs, { stdio: ["ignore", "pipe", "inherit"], env: serviceEnv });
 
 let fuse: ChildProcess | null = null;

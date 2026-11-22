@@ -30,10 +30,6 @@ async function waitFor<T>(fn: () => T | null | undefined | false, timeoutMs = 40
   throw new Error(`timeout waiting for ${label}${last ? `: ${String(last)}` : ""}`);
 }
 
-function readWhenVisible(file: string): string {
-  return fs.readFileSync(file, "utf8");
-}
-
 function sh(command: string): string {
   return execFileSync("bash", ["-c", command], { encoding: "utf8" }).trim();
 }
@@ -118,8 +114,16 @@ test("fuse: real mount supports editor-style open/write/save/rename/delete", { s
     fs.rmdirSync(`${m}/docs/sub`);
     assert.throws(() => fs.statSync(`${m}/docs/copy.txt`));
 
+    // directory rename moves the whole subtree
+    fs.mkdirSync(`${m}/dir/sub`, { recursive: true });
+    fs.writeFileSync(`${m}/dir/sub/x.txt`, "x\n");
+    fs.renameSync(`${m}/dir`, `${m}/archive`);
+    await waitFor(() => {
+      try { return fs.readFileSync(`${m}/archive/sub/x.txt`, "utf8") === "x\n"; } catch { return false; }
+    }, 5000, "directory rename visible");
+
     // listing shows the virtual tree
-    assert.deepEqual(fs.readdirSync(m).sort(), ["big.bin", "docs"]);
+    assert.deepEqual(fs.readdirSync(m).sort(), ["archive", "big.bin", "docs"]);
     assert.deepEqual(fs.readdirSync(`${m}/docs`).sort(), ["moved.txt", "save.txt"]);
 
     // unmount and verify the vault independently of the adapter

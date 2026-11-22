@@ -195,8 +195,28 @@ async function main(): Promise<void> {
     }
     case "import": {
       await withVault(args, async (vault) => {
-        const local = args.positional[1];
+        const sources = args.positional.slice(1);
+        const local = sources[0];
         if (!local) throw new SvError("UNSUPPORTED_OPERATION", "usage: sv import <vaultDir> <file...> [--to path] [--tag tag]");
+        if (sources.length > 1) {
+          const base = flag(args, "--to");
+          const results: { path: string; size: number }[] = [];
+          for (const source of sources) {
+            const stat = await fsp.stat(source);
+            if (stat.isDirectory()) throw new SvError("UNSUPPORTED_OPERATION", "multiple directory imports are not supported; run one at a time");
+            const name = path.basename(source);
+            results.push(await vault.importFile(source, {
+              path: base ? `${base.replace(/\/+$/u, "")}/${name}` : name,
+              ...(flag(args, "--tag") ? { tags: [flag(args, "--tag")!] } : {}),
+              pin: has(args, "--pin"),
+              autoRename: has(args, "--auto-rename"),
+            }));
+          }
+          output(args, results, () => {
+            for (const item of results) process.stdout.write(`imported ${item.path} (${formatBytes(item.size)})\n`);
+          });
+          return;
+        }
         const stat = await fsp.stat(local);
         if (stat.isDirectory()) {
           const result = await vault.importDirectory(local, {
@@ -314,7 +334,13 @@ async function main(): Promise<void> {
         const [from, to] = [args.positional[1], args.positional[2]];
         if (!from || !to) throw new SvError("UNSUPPORTED_OPERATION", `usage: sv ${group} <vaultDir> <from> <to>`);
         if (group === "mv") {
-          await vault.rename(from, to);
+          const sourceEntry = vault.entryByPath(from);
+          if (sourceEntry) {
+            if (vault.entryByPath(to)) await vault.replaceFile(from, to);
+            else await vault.rename(from, to);
+          } else {
+            await vault.renameDirectory(from, to);
+          }
           process.stdout.write(`moved ${from} -> ${to}\n`);
         } else {
           const result = await vault.copy(from, to);
@@ -828,6 +854,11 @@ async function main(): Promise<void> {
     default:
       throw new SvError("UNSUPPORTED_OPERATION", `unknown command ${JSON.stringify(group)}`);
   }
+}
+
+function dirnameOf(target: string): string {
+  const slash = target.lastIndexOf("/");
+  return slash === -1 ? "" : target.slice(0, slash);
 }
 
 function requireRelay(vault: Vault): string {

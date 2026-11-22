@@ -322,3 +322,23 @@ test("directories: root listing contains only direct children", async () => {
   assert.deepEqual(docs.files.map((entry) => entry.path), ["docs/nested.txt"]);
   assert.deepEqual(docs.directories, []);
 });
+
+test("directories: rename moves the subtree and requires an existing parent", async () => {
+  const { vault } = await newVault();
+  const source = makeTmpDir("sv-src-");
+  const { file } = writeFixture(source, "leaf.txt", 100, "dir-rename");
+  await vault.mkdir("docs/sub");
+  await vault.importFile(file, { path: "docs/sub/leaf.txt" });
+  await assert.rejects(
+    () => vault.renameDirectory("docs", "missing-parent/docs"),
+    (error: unknown) => error instanceof SvError && error.code === "NOT_FOUND",
+  );
+  await vault.mkdir("archive");
+  const result = await vault.renameDirectory("docs", "archive/docs");
+  assert.equal(result.moved, 1);
+  assert.equal(vault.entryByPath("docs/sub/leaf.txt"), null);
+  assert.equal(vault.entryByPath("archive/docs/sub/leaf.txt")?.fileId !== undefined, true);
+  assert.deepEqual(vault.listDirectory("").directories, ["archive"]);
+  assert.deepEqual(vault.listDirectory("archive").directories, ["archive/docs"]);
+  assert.equal((await vault.verify({ deep: true })).ok, true);
+});

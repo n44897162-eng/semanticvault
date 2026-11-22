@@ -16,6 +16,7 @@ import { randomBytes } from "node:crypto";
 import { Vault, type FileEntry } from "../../core/vault-api/vault.ts";
 import { SvError, isSvError } from "../../packages/protocol/errors.ts";
 import { normalizeVaultPath, pathKey, dirname, basename } from "../../core/model/path.ts";
+import type { FileManifest } from "../../core/model/manifest.ts";
 import { bytesToHex } from "../../packages/protocol/ids.ts";
 import { SyncEngine } from "../../core/sync-engine/engine.ts";
 import { HttpRelayClient } from "../../core/sync-engine/relay-client.ts";
@@ -26,11 +27,13 @@ export interface ServiceOptions {
   readonly port?: number;
   readonly host?: string;
   readonly now?: () => number;
+  /** Enables on-demand download of remote-only content while mounted. */
+  readonly relayUrl?: string;
 }
 
 interface WriteHandle {
   readonly id: string;
-  readonly targetPath: string;
+  targetPath: string;
   readonly stagingPath: string;
   file: fsp.FileHandle | null;
   size: number;
@@ -44,6 +47,8 @@ interface WriteHandle {
   modified: boolean;
   /** O_TRUNC/create: even an untouched handle must produce an empty version. */
   mustCommit: boolean;
+  /** unlink() while open: POSIX keeps the fd readable but never recreates the name. */
+  orphaned: boolean;
 }
 
 const MAX_READ = 1024 * 1024;
@@ -55,6 +60,12 @@ export class VaultService {
   private readonly server: http.Server;
   private readonly options: ServiceOptions;
   private readonly handles = new Map<string, WriteHandle>();
+  /** Names created by an open handle but not committed yet (POSIX visibility). */
+  private readonly pendingCreates = new Map<string, string>();
+  // Immutable chunks make a small LRU safe; FUSE reads arrive in 128 KiB slices
+  // and would otherwise re-decrypt the same 1 MiB chunk many times.
+  private readonly chunkCache = new Map<string, Uint8Array>();
+  private readonly layoutCache = new Map<string, { offsets: number[]; total: number }>();
   private readonly stagingDir: string;
   private port = 0;
   private closed = false;
@@ -71,6 +82,7 @@ export class VaultService {
 
   static async open(options: ServiceOptions): Promise<VaultService> {
     const vault = await Vault.open({ dir: options.vaultDir, passphrase: options.passphrase });
+    if (options.relayUrl) vault.repo.setSetting("relay_url", options.relayUrl);
     const service = new VaultService(vault, options);
     await fsp.mkdir(service.stagingDir, { recursive: true, mode: 0o700 });
     await service.cleanupStaging();
@@ -100,6 +112,7 @@ export class VaultService {
       await fsp.rm(handle.stagingPath, { force: true }).catch(() => undefined);
     }
     this.handles.clear();
+    this.pendingCreates.clear();
     await new Promise<void>((resolve) => this.server.close(() => resolve()));
     await this.vault.lock();
   }
@@ -184,7 +197,7 @@ export class VaultService {
       case "stat": return this.stat(String(args.path ?? "/"));
       case "list": return this.list(String(args.path ?? "/"));
       case "mkdir": await this.vault.ensureDirectory(vaultPath(args.path)); return { ok: true };
-      case "unlink": await this.vault.remove(vaultPath(args.path)); return { ok: true };
+      case "unlink": await this.unlink(vaultPath(args.path)); return { ok: true };
       case "rmdir": await this.vault.rmdir(vaultPath(args.path)); return { ok: true };
       case "rename": await this.renamePath(vaultPath(args.from), vaultPath(args.to)); return { ok: true };
       case "truncate": await this.truncate(vaultPath(args.path), Number(args.size ?? 0)); return { ok: true };
@@ -201,14 +214,14 @@ export class VaultService {
   private async stat(rawPath: string, inoHint?: number): Promise<{ type: string; size: number; mtime_ms: number; ino?: number; fileId?: string }> {
     const target = vaultPath(rawPath);
     if (target === "") return { type: "dir", size: 0, mtime_ms: this.options.now?.() ?? Date.now() };
+    const pending = this.pendingCreates.get(target);
+    if (pending) {
+      const handle = this.handles.get(pending);
+      if (handle) return { type: "file", size: handle.size, mtime_ms: Date.now(), ...(inoHint !== undefined ? { ino: inoHint } : {}) };
+    }
     const entry = this.vault.entryByPath(target);
     if (entry) return { type: "file", size: entry.size, mtime_ms: this.mtimeOf(entry), ...(inoHint !== undefined ? { ino: inoHint } : {}), fileId: entry.fileId };
-    const listing = this.vault.listDirectory(target);
-    if (listing.directories.length >= 0) {
-      const exists = this.vault.repo.db.get("SELECT 1 AS x FROM directories WHERE path_key = ? AND deleted_hlc IS NULL", pathKey(target)) !== undefined
-        || this.vault.repo.db.get("SELECT 1 AS x FROM active_paths WHERE path_key LIKE ? LIMIT 1", `${pathKey(target)}/%`) !== undefined;
-      if (exists) return { type: "dir", size: 0, mtime_ms: Date.now() };
-    }
+    if (this.pathIsDirectory(target)) return { type: "dir", size: 0, mtime_ms: Date.now() };
     throw new SvError("NOT_FOUND", "no such file or directory", { details: { fs_errno: "ENOENT" } });
   }
 
@@ -226,14 +239,84 @@ export class VaultService {
       ...listing.directories.map((dir) => ({ name: basename(dir), type: "dir", size: 0, mtime_ms: Date.now() })),
       ...listing.files.map((file) => ({ name: file.path === null ? file.fileId : basename(file.path), type: "file", size: file.size, mtime_ms: this.mtimeOf(file) })),
     ];
+    const existing = new Set(entries.map((entry) => entry.name));
+    for (const [pendingPath, handleId] of this.pendingCreates) {
+      const parent = dirname(pendingPath);
+      if (parent !== target) continue;
+      const name = basename(pendingPath);
+      if (existing.has(name)) continue;
+      const handle = this.handles.get(handleId);
+      entries.push({ name, type: "file", size: handle?.size ?? 0, mtime_ms: Date.now() });
+    }
     return { entries };
+  }
+
+  private async unlink(target: string): Promise<void> {
+    const pending = this.pendingCreates.get(target);
+    if (pending !== undefined) {
+      const handle = this.handles.get(pending);
+      if (handle) handle.orphaned = true;
+      this.pendingCreates.delete(target);
+      return;
+    }
+    for (const handle of this.handles.values()) {
+      if (handle.targetPath === target) handle.orphaned = true;
+    }
+    await this.vault.remove(target);
   }
 
   private async renamePath(from: string, to: string): Promise<void> {
     if (from === to) return;
+    const pendingSource = this.pendingCreates.get(from);
+    const pendingTarget = this.pendingCreates.get(to);
+    if (pendingTarget !== undefined) {
+      const handle = this.handles.get(pendingTarget);
+      if (handle) handle.orphaned = true;
+      this.pendingCreates.delete(to);
+    }
+    const isSubtree = (candidate: string): boolean => candidate === from || candidate.startsWith(`${from}/`);
+    for (const handle of this.handles.values()) {
+      if (handle.targetPath === to) handle.orphaned = true;
+      if (isSubtree(handle.targetPath)) handle.targetPath = `${to}${handle.targetPath.slice(from.length)}`;
+    }
+    for (const [pendingPath, handleId] of [...this.pendingCreates]) {
+      if (!isSubtree(pendingPath)) continue;
+      this.pendingCreates.delete(pendingPath);
+      this.pendingCreates.set(`${to}${pendingPath.slice(from.length)}`, handleId);
+    }
+    if (pendingSource !== undefined) {
+      this.pendingCreates.delete(from);
+      this.pendingCreates.set(to, pendingSource);
+      const target = this.vault.entryByPath(to);
+      if (!target) return; // still pending at the new name
+      // Destination exists: commit the staged source as a new version of it.
+      const handle = this.handles.get(pendingSource);
+      if (handle) {
+        const staged = await fsp.readFile(handle.stagingPath).catch(() => new Uint8Array(0));
+        await this.vault.writeFileAtPath(to, staged);
+        handle.orphaned = true;
+        this.pendingCreates.delete(to);
+      }
+      return;
+    }
     const target = this.vault.entryByPath(to);
+    if (!target && this.pathIsDirectory(from)) {
+      await this.vault.renameDirectory(from, to);
+      return;
+    }
     if (target) return this.vault.replaceFile(from, to);
     return this.vault.rename(from, to);
+  }
+
+  /** True when a file occupies this path or any ancestor (POSIX ENOTDIR). */
+  private fileOccupiesAncestor(target: string): boolean {
+    const key = pathKey(target);
+    const parts = key.split("/");
+    for (let index = 1; index < parts.length; index++) {
+      const prefix = parts.slice(0, index).join("/");
+      if (this.vault.repo.activeRegistrations(prefix).length > 0) return true;
+    }
+    return false;
   }
 
   private pathIsDirectory(target: string): boolean {
@@ -251,6 +334,9 @@ export class VaultService {
     }
     if (!existing) {
       // Parent must exist (POSIX ENOENT semantics).
+      if (this.fileOccupiesAncestor(target)) {
+        throw new SvError("UNSUPPORTED_OPERATION", "a parent path is a file", { details: { fs_errno: "ENOTDIR" } });
+      }
       const parent = dirname(target);
       if (!this.pathIsDirectory(parent)) {
         throw new SvError("NOT_FOUND", "parent directory does not exist", { details: { fs_errno: "ENOENT" } });
@@ -258,7 +344,7 @@ export class VaultService {
     }
     const id = bytesToHex(randomBytes(12));
     const stagingPath = path.join(this.stagingDir, id);
-    const file = await fsp.open(stagingPath, "wx", 0o600);
+    const file = await fsp.open(stagingPath, "wx+", 0o600);
     const handle: WriteHandle = {
       id,
       targetPath: target,
@@ -271,8 +357,10 @@ export class VaultService {
       prefetched: false,
       modified: false,
       mustCommit: truncate || !existing,
+      orphaned: false,
     };
     this.handles.set(id, handle);
+    if (!existing) this.pendingCreates.set(target, id);
     return { handle: id, size: handle.size, created: !existing };
   }
 
@@ -293,6 +381,8 @@ export class VaultService {
   private async writeAt(id: string, offset: number, bytes: Uint8Array): Promise<void> {
     const handle = this.handleFor(id);
     if (!handle.file) throw new SvError("UNSUPPORTED_OPERATION", "write handle is closed", { details: { fs_errno: "EBADF" } });
+    // Staging must contain the full logical file: a later append at baseSize
+    // still needs the base bytes for the commit to be correct.
     await this.ensurePrefetched(handle);
     await handle.file.write(bytes, 0, bytes.length, offset);
     handle.size = Math.max(handle.size, offset + bytes.length);
@@ -306,6 +396,9 @@ export class VaultService {
     if (args.handle) {
       const handle = this.handleFor(args.handle);
       if (handle.file) {
+        // O_RDWR reads before the first write must see the base content, which is
+        // prefetched lazily.
+        await this.ensurePrefetched(handle);
         const buffer = new Uint8Array(Math.min(size, Math.max(0, handle.size - offset)));
         if (buffer.length === 0) return buffer;
         const { bytesRead } = await handle.file.read(buffer, 0, buffer.length, offset);
@@ -313,6 +406,16 @@ export class VaultService {
       }
     }
     const target = vaultPath(args.path);
+    const pending = this.pendingCreates.get(target);
+    if (pending !== undefined) {
+      const handle = this.handles.get(pending);
+      if (handle?.file) {
+        const buffer = new Uint8Array(Math.min(size, Math.max(0, handle.size - offset)));
+        if (buffer.length === 0) return buffer;
+        const { bytesRead } = await handle.file.read(buffer, 0, buffer.length, offset);
+        return buffer.subarray(0, bytesRead);
+      }
+    }
     const entry = this.vault.entryByPath(target);
     if (!entry) throw new SvError("NOT_FOUND", "no such file", { details: { fs_errno: "ENOENT" } });
     return this.readVersionRange(entry.versionId, offset, size);
@@ -331,24 +434,56 @@ export class VaultService {
    * read (capped at MAX_READ), this must cover the whole range or a normal save
    * would silently truncate large files.
    */
+  private chunkLayout(versionId: string): { manifest: FileManifest; offsets: number[]; total: number } {
+    const cached = this.layoutCache.get(versionId);
+    const manifest = this.vault.repo.getManifest(versionId);
+    if (!manifest) throw new SvError("CORRUPT_METADATA", "manifest is missing");
+    if (cached) {
+      this.layoutCache.delete(versionId);
+      this.layoutCache.set(versionId, cached);
+      return { manifest, offsets: cached.offsets, total: cached.total };
+    }
+    const offsets: number[] = [];
+    let cursor = 0;
+    for (const chunk of manifest.chunks) {
+      offsets.push(cursor);
+      cursor += chunk.plain_size;
+    }
+    const entry = { offsets, total: cursor };
+    this.layoutCache.set(versionId, entry);
+    if (this.layoutCache.size > 8) this.layoutCache.delete(this.layoutCache.keys().next().value as string);
+    return { manifest, offsets, total: cursor };
+  }
+
+  private async readChunkCached(chunkId: string, fileId: string): Promise<Uint8Array> {
+    const cached = this.chunkCache.get(chunkId);
+    if (cached) {
+      this.chunkCache.delete(chunkId);
+      this.chunkCache.set(chunkId, cached);
+      return cached;
+    }
+    let plain: Uint8Array;
+    try {
+      plain = await this.vault.objects.readChunkPlaintext(chunkId);
+    } catch {
+      await this.ensureRemoteContent(fileId);
+      plain = await this.vault.objects.readChunkPlaintext(chunkId);
+    }
+    this.chunkCache.set(chunkId, plain);
+    if (this.chunkCache.size > 16) this.chunkCache.delete(this.chunkCache.keys().next().value as string);
+    return plain;
+  }
+
   private async copyVersionRangeToFile(versionId: string, offset: number, length: number, dest: fsp.FileHandle): Promise<void> {
     const version = this.vault.repo.getVersion(versionId);
     if (!version) throw new SvError("NOT_FOUND", "version disappeared");
-    const manifest = this.vault.repo.getManifest(versionId);
-    if (!manifest) throw new SvError("CORRUPT_METADATA", "manifest is missing");
-    const end = Math.min(version.size, offset + length);
-    let cursor = 0;
-    for (const chunk of manifest.chunks) {
-      const chunkStart = cursor;
-      cursor += chunk.plain_size;
-      if (cursor <= offset || chunkStart >= end) continue;
-      let plain: Uint8Array;
-      try {
-        plain = await this.vault.objects.readChunkPlaintext(chunk.chunk_id);
-      } catch {
-        await this.ensureRemoteContent(version.file_id);
-        plain = await this.vault.objects.readChunkPlaintext(chunk.chunk_id);
-      }
+    const { manifest, offsets, total } = this.chunkLayout(versionId);
+    const end = Math.min(total, offset + length);
+    for (let index = 0; index < manifest.chunks.length; index++) {
+      const chunk = manifest.chunks[index]!;
+      const chunkStart = offsets[index]!;
+      if (chunkStart + chunk.plain_size <= offset || chunkStart >= end) continue;
+      const plain = await this.readChunkCached(chunk.chunk_id, version.file_id);
       const from = Math.max(0, offset - chunkStart);
       const to = Math.min(plain.length, end - chunkStart);
       const slice = plain.subarray(from, to);
@@ -359,24 +494,15 @@ export class VaultService {
   private async readVersionRange(versionId: string, offset: number, size: number): Promise<Uint8Array> {
     const version = this.vault.repo.getVersion(versionId);
     if (!version) throw new SvError("NOT_FOUND", "version disappeared");
-    const manifest = this.vault.repo.getManifest(versionId);
-    if (!manifest) throw new SvError("CORRUPT_METADATA", "manifest is missing");
-    const end = Math.min(version.size, offset + size);
+    const { manifest, offsets, total } = this.chunkLayout(versionId);
+    const end = Math.min(total, offset + size);
     if (end <= offset) return new Uint8Array(0);
     const wanted = new Uint8Array(end - offset);
-    let cursor = 0;
-    for (const chunk of manifest.chunks) {
-      const chunkStart = cursor;
-      cursor += chunk.plain_size;
-      if (cursor <= offset || chunkStart >= end) continue;
-      let plain: Uint8Array;
-      try {
-        plain = await this.vault.objects.readChunkPlaintext(chunk.chunk_id);
-      } catch {
-        // On-demand hydration once, then retry the chunk.
-        await this.ensureRemoteContent(version.file_id);
-        plain = await this.vault.objects.readChunkPlaintext(chunk.chunk_id);
-      }
+    for (let index = 0; index < manifest.chunks.length; index++) {
+      const chunk = manifest.chunks[index]!;
+      const chunkStart = offsets[index]!;
+      if (chunkStart + chunk.plain_size <= offset || chunkStart >= end) continue;
+      const plain = await this.readChunkCached(chunk.chunk_id, version.file_id);
       const from = Math.max(0, offset - chunkStart);
       const to = Math.min(plain.length, end - chunkStart);
       wanted.set(plain.subarray(from, to), chunkStart + from - offset);
@@ -392,7 +518,7 @@ export class VaultService {
       return;
     }
     const stagingPath = path.join(this.stagingDir, `truncate-${bytesToHex(randomBytes(8))}`);
-    const file = await fsp.open(stagingPath, "wx", 0o600);
+    const file = await fsp.open(stagingPath, "wx+", 0o600);
     try {
       const currentSize = existing?.size ?? 0;
       const copyLength = Math.min(size, currentSize);
@@ -414,6 +540,14 @@ export class VaultService {
   private async commit(id: string): Promise<{ fileId: string; versionId: string; size: number }> {
     const handle = this.handleFor(id);
     try {
+      if (handle.orphaned) {
+        // The name was unlinked while open; POSIX discards the data on close.
+        await handle.file?.close();
+        handle.file = null;
+        await fsp.rm(handle.stagingPath, { force: true }).catch(() => undefined);
+        this.handles.delete(id);
+        return { fileId: "", versionId: "", size: 0 };
+      }
       if (!handle.mustCommit && !handle.modified) {
         // Open-for-write without any change must not create a new version.
         await handle.file?.close();
@@ -430,6 +564,7 @@ export class VaultService {
       const result = await this.vault.commitStagingFile(handle.stagingPath, handle.targetPath, {
         ...(handle.contentType ? { contentType: handle.contentType } : {}),
       });
+      for (const [pathKeyValue, handleId] of this.pendingCreates) if (handleId === id) this.pendingCreates.delete(pathKeyValue);
       this.handles.delete(id);
       return { fileId: result.fileId, versionId: result.versionId, size: result.size };
     } catch (error) {
@@ -454,6 +589,7 @@ export class VaultService {
     const handle = this.handles.get(id);
     if (!handle) return;
     this.handles.delete(id);
+    for (const [pathKeyValue, handleId] of this.pendingCreates) if (handleId === id) this.pendingCreates.delete(pathKeyValue);
     await handle.file?.close().catch(() => undefined);
     await fsp.rm(handle.stagingPath, { force: true }).catch(() => undefined);
   }

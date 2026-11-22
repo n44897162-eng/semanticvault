@@ -154,3 +154,46 @@ test("delete/modify: restore keeps the later edit and closes the conflict on eve
   await a.lock();
   await b.lock();
 });
+
+test("atomic replace refuses an unresolved destination and versions after resolution", async () => {
+  const relay = new MemoryRelay(new Rng("replace-conflict"));
+  const a = await Vault.create({ dir: makeTmpDir("sv-rc-a-"), passphrase: PASSPHRASE, deviceName: "a", kdf: TEST_KDF, chunker: TEST_CHUNKER });
+  relay.registerVault(a.vaultId, a.deviceId, a.device.publicKey, "a");
+  const b = await Vault.createJoined({
+    dir: makeTmpDir("sv-rc-b-"), passphrase: PASSPHRASE, vaultId: a.vaultId, masterKey: a.keys.masterKey,
+    deviceName: "b", kdf: TEST_KDF, chunker: TEST_CHUNKER,
+    trustedPeer: { deviceId: a.deviceId, publicKeyHex: Buffer.from(a.device.publicKey).toString("hex"), name: "a" },
+  });
+  relay.addDevice(a.vaultId, b.deviceId, b.device.publicKey, "b");
+  await a.enrollDevice(b.deviceId, Buffer.from(b.device.publicKey).toString("hex"), "b");
+  const ea = new SyncEngine(a, relay.transport(a.vaultId, a.deviceId));
+  const eb = new SyncEngine(b, relay.transport(b.vaultId, b.deviceId));
+  const src = makeTmpDir("sv-rc-src-");
+  fs.writeFileSync(path.join(src, "doc.txt"), "base");
+  fs.writeFileSync(path.join(src, "tmp.txt"), "replacement");
+  const target = await a.importFile(path.join(src, "doc.txt"), { path: "doc.txt" });
+  await ea.runOnce();
+  await eb.runOnce();
+  await a.writeFileAtPath("doc.txt", new TextEncoder().encode("from a"));
+  await b.writeFileAtPath("doc.txt", new TextEncoder().encode("from b"));
+  for (let round = 0; round < 4; round++) {
+    await ea.runOnce();
+    await eb.runOnce();
+  }
+  assert.equal(a.repo.headIds(target.fileId).length, 2);
+  await a.importFile(path.join(src, "tmp.txt"), { path: "tmp.txt" });
+  await assert.rejects(
+    () => a.replaceFile("tmp.txt", "doc.txt"),
+    (error: unknown) => error instanceof SvError && error.code === "CONTENT_CONFLICT",
+  );
+  const conflict = a.conflicts().find((candidate) => candidate.kind === "content")!;
+  a.resolveConflict(conflict.id, "keep_a");
+  const before = a.versions(target.fileId).length;
+  await a.replaceFile("tmp.txt", "doc.txt");
+  assert.deepEqual(new TextDecoder().decode(await a.readPath("doc.txt")), "replacement");
+  assert.equal(a.versions(target.fileId).length, before + 1, "replace becomes a new version");
+  assert.equal(a.entryByPath("tmp.txt"), null, "source temporary is removed");
+  assert.equal(a.repo.getFile(target.fileId)!.deleted_hlc, null);
+  await a.lock();
+  await b.lock();
+});

@@ -27,7 +27,13 @@ if (!passphrase) {
   process.exit(65);
 }
 
-const service = await VaultService.open({ vaultDir: dir, passphrase, port: Number(arg("--port") ?? "0") });
+const relayUrl = arg("--relay") ?? process.env.SV_RELAY_URL;
+const service = await VaultService.open({
+  vaultDir: dir,
+  passphrase,
+  port: Number(arg("--port") ?? "0"),
+  ...(relayUrl ? { relayUrl } : {}),
+});
 await service.listen();
 process.stdout.write(`SERVICE ${JSON.stringify({ port: Number(new URL(service.url).port), token: service.token })}\n`);
 

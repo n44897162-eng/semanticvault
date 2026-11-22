@@ -38,7 +38,9 @@
 - [28. ftruncate 与 close 提交竞态 / 提交后 inode 失效 / launcher 路径错误](#28-ftruncate-与-close-提交竞态--提交后-inode-失效--launcher-路径错误)
 - [29. 原子替换丢失目标 FileId 与版本历史](#29-原子替换丢失目标-fileid-与版本历史)
 - [30. 传输/检索/中继能力补全（续传、Web 全文、TLS）](#30-传输检索中继能力补全续传web-全文tls)
-- [31. 回归测试总表](#31-回归测试总表)
+- [31. 虚拟盘句柄语义、目录重命名、CLI/查询优化](#31-虚拟盘句柄语义目录重命名cli查询优化)
+- [32. 远程水合、目录重命名父路径与 `..` inode](#32-远程水合目录重命名父路径与--inode)
+- [33. 回归测试总表](#33-回归测试总表)
 
 ## 1. manifest 重建时丢失 `created_by`
 
@@ -632,7 +634,45 @@ FUSE 集成测试断言 FileId 不变、版本数 +1。
 **回归**
 `tests/interoperability/http-relay.test.ts` → `object downloads resume...`、`optional TLS serves the same API`；`scripts/browser-e2e.mjs` → `full-text search (cached)`。
 
-## 31. 回归测试总表
+## 31. 虚拟盘句柄语义、目录重命名、CLI/查询优化
+
+**症状**
+- O_RDWR 打开已有文件后、首次写入前读取，返回空（基础内容只在首次写入时复制）；
+- `touch`/创建后未 close 时 `stat`/`unlink`/`rename` 报不存在；
+- unlink 后 close 又把文件名创建回来；
+- rename 打开的句柄仍指向旧路径；
+- `mv dir newdir` 不支持；
+- 原子替换在目标存在未解决内容冲突时会静默建立“无父版本”，破坏 DAG；
+- service `stat` 每次 getattr 都做全量目录列举；verify 每个对象一次 SQL；
+- `ids` 单测偶发失败（UUID 组内出现 `-4`）。
+
+**修复**
+- 服务维护待提交创建视图；读句柄先按需预取；unlink 标记 orphan 并在 close 丢弃；rename/目录 rename 同步更新句柄与 pending 名字；父路径为文件返回 `ENOTDIR`。
+- 新增 `Vault.renameDirectory`（子树移动 + 目录记录去重），FUSE/CLI 接入。
+- 原子替换拒绝未解决冲突目标；解决后以目标为父生成新版本。
+- service `stat` 用 SQL 判断目录；chunk/layout 有界 LRU；verify 孤儿检查一次加载映射；短查询水合上限。
+- CLI 支持批量导入、`mv` 覆盖替换、`cat` 传 fileId。
+- UUID 断言改为显式修改 version nibble。
+
+**回归**
+`tests/interoperability/vault-service.test.ts`（4 个用例）、`tests/interoperability/fuse.test.ts`（含目录 rename）、`tests/unit/conflict.test.ts`（替换冲突）、`tests/unit/protocol.test.ts`。
+
+## 32. 远程水合、目录重命名父路径与 `..` inode
+
+**症状**
+- 通过虚拟盘读取 `RemoteOnly` 文件时直接 EIO，即使已配置中继；
+- 目录重命名到不存在的新父目录下会“成功”但父目录不可见；
+- `readdir` 的 `..` 使用当前目录 inode，`find` 等工具可能异常。
+
+**修复**
+- `vault-service --relay` 把中继地址写入 Vault 设置；范围读在 chunk 缺失时调用 `ensureLocalContent` 后重试；
+- `renameDirectory` 校验目标父目录存在，并显式创建目标父链目录记录；
+- FUSE `readdir` 计算真实父路径的 inode。
+
+**回归**
+`tests/interoperability/vault-service.test.ts` → `reading a remote-only file hydrates it from the relay`；`tests/unit/vault.test.ts` → `directories: rename moves the subtree and requires an existing parent`；FUSE 集成测试。
+
+## 33. 回归测试总表
 
 | # | 问题 | 关键回归测试 |
 | --- | --- | --- |
@@ -666,6 +706,8 @@ FUSE 集成测试断言 FileId 不变、版本数 +1。
 | 28 | ftruncate/inode/launcher | 同上 |
 | 29 | 原子替换身份 | 同上（FileId/版本断言） |
 | 30 | 续传/Web 全文/TLS | `object downloads resume...`；`optional TLS...`；浏览器 E2E |
+| 31 | 句柄/目录/替换/CLI/查询 | `vault service: O_RDWR...`、`unlink while open...`、`rename while open...`、FUSE 测试、`atomic replace refuses...` |
+| 32 | 远程水合/目录父路径/`..` | `reading a remote-only file...`、`directories: rename moves...`、FUSE 测试 |
 
 **复跑命令**（Node 24 需要 glob，不能用目录）：
 
@@ -677,4 +719,4 @@ node --test 'tests/interoperability/*.test.ts'
 node --test 'tests/crash-consistency/*.test.ts'
 ```
 
-2026-11-22 11:50 CST 全量结果：JS/TS **61/61 通过**（含真实 FUSE 挂载、续传、TLS）；Rust `cargo test --locked` **6/6 通过**（两组命令见 README「测试」）。
+2026-11-22 12:50 CST 全量结果：JS/TS **68/68 通过**（含真实 FUSE 挂载、服务句柄语义/远程水合、续传、TLS）；Rust `cargo test --locked` **6/6 通过**（两组命令见 README「测试」）。

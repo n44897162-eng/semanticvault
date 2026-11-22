@@ -126,6 +126,21 @@ try {
   }
   const tagP95 = percentile(tagSamples, 95);
 
+  const cjkSamples: number[] = [];
+  for (let i = 0; i < 40; i++) {
+    const t = performance.now();
+    cold.search({ text: "数据", limit: 20 });
+    cjkSamples.push(performance.now() - t);
+  }
+  const cjkP95 = percentile(cjkSamples, 95);
+  const cjkMultiSamples: number[] = [];
+  for (let i = 0; i < 40; i++) {
+    const t = performance.now();
+    cold.search({ text: "数据 中枢", limit: 20 });
+    cjkMultiSamples.push(performance.now() - t);
+  }
+  const cjkMultiP95 = percentile(cjkMultiSamples, 95);
+
   const scanStart = performance.now();
   const chunks = cold.db.all<{ n: number }>("SELECT COUNT(*) AS n FROM chunk_locations WHERE state = 'present'");
   const scanMs = performance.now() - scanStart;
@@ -148,7 +163,7 @@ try {
 
   const result = {
     generated_at: new Date().toISOString(),
-    environment: { node: process.version, platform: process.platform, arch: process.arch, cpus: (await import("node:os")).cpus().length, rss_limit_mb: rssMb },
+    environment: { node: process.version, platform: process.platform, arch: process.arch, cpus: (await import("node:os")).cpus().length, process_rss_mb: rssMb },
     corpus: { files: FILE_COUNT, seed_ms: Math.round(seedMs) },
     budgets: {
       cold_start_p95_ms: Math.round(openMs + listP95),
@@ -162,6 +177,8 @@ try {
       fulltext_p95_ms: Number(ftsP95.toFixed(1)),
       fulltext_budget_ms: 500,
       tag_query_p95_ms: Number(tagP95.toFixed(1)),
+      cjk_short_p95_ms: Number(cjkP95.toFixed(1)),
+      cjk_multi_p95_ms: Number(cjkMultiP95.toFixed(1)),
       metadata_scan_ms: Number(scanMs.toFixed(1)),
     },
     import: {
@@ -177,6 +194,7 @@ try {
       cold_start_ok: openMs + listP95 < 5000,
       path_search_ok: pathP95 < 200,
       fulltext_ok: ftsP95 < 500,
+      cjk_ok: cjkP95 < 500 && cjkMultiP95 < 500,
       memory_ok: peakRssMb < 1024,
     },
   };

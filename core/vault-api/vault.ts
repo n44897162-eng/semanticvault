@@ -829,6 +829,12 @@ export class Vault {
     const sourceManifest = sourceVersionId ? this.repository.getManifest(sourceVersionId) : undefined;
     if (!sourceVersionId || !sourceManifest) throw new SvError("CORRUPT_METADATA", "source version is missing its manifest");
     const targetHeads = this.repository.headIds(targetRegistration.fileId);
+    const targetSelection = this.repository.db.get<{ version_id: string }>("SELECT version_id FROM version_selection WHERE file_id = ?", targetRegistration.fileId);
+    if (targetHeads.length > 1 && !targetSelection) {
+      throw new SvError("CONTENT_CONFLICT", "destination file has unresolved content conflicts", {
+        hint: "先在冲突中心解决目标文件的冲突，再执行原子替换。",
+      });
+    }
     const newManifest = buildManifest({
       fileId: targetRegistration.fileId,
       contentBlake3: sourceManifest.content_blake3,
@@ -842,7 +848,7 @@ export class Vault {
       })),
       contentType: sourceManifest.content_type,
       createdBy: this.device.deviceId,
-      parentVersionIds: targetHeads.length === 1 ? targetHeads : [],
+      parentVersionIds: [targetSelection?.version_id ?? targetHeads[0]!],
     });
     this.database.tx(() => {
       this.commitOp({
@@ -864,6 +870,67 @@ export class Vault {
     });
     this.repository.queueIndexJob(targetRegistration.fileId, newManifest.version_id, this.clock());
     await this.processIndexJobs();
+  }
+
+  /** Renames a directory subtree (POSIX `mv dir newdir`). */
+  async renameDirectory(fromPath: string, toPath: string): Promise<{ moved: number }> {
+    const from = normalizeVaultPath(fromPath);
+    const to = normalizeVaultPath(toPath);
+    if (pathKey(from) === pathKey(to)) return { moved: 0 };
+    if (isInside(from, to)) throw new SvError("UNSUPPORTED_OPERATION", "cannot move a directory into itself");
+    const fromKey = pathKey(from);
+    const toKey = pathKey(to);
+    const descendants = this.repository.db.all<{ path: string; path_key: string; file_id: string }>(
+      "SELECT path, path_key, file_id FROM active_paths WHERE path_key LIKE ?",
+      `${fromKey}/%`,
+    );
+    const explicitDirs = this.repository.db.all<{ path_key: string; path: string }>(
+      "SELECT path_key, path FROM directories WHERE deleted_hlc IS NULL AND (path_key = ? OR path_key LIKE ?)",
+      fromKey,
+      `${fromKey}/%`,
+    );
+    if (descendants.length === 0 && explicitDirs.length === 0) throw new SvError("NOT_FOUND", "directory does not exist", { details: { fs_errno: "ENOENT" } });
+    if (this.repository.activeRegistrations(toKey).length > 0) throw new SvError("NAME_CONFLICT", "destination is a file");
+    if (this.hasDescendantPaths(toKey) || this.isActiveDirectory(toKey)) throw new SvError("NAME_CONFLICT", "destination directory already exists");
+    const destinationParent = pathDirname(to);
+    if (destinationParent !== "" && !this.isActiveDirectory(pathKey(destinationParent)) && !this.hasDescendantPaths(pathKey(destinationParent))) {
+      throw new SvError("NOT_FOUND", "destination parent directory does not exist", { details: { fs_errno: "ENOENT" } });
+    }
+    const targetDirectories = new Set<string>([to]);
+    if (destinationParent !== "") {
+      const parts = destinationParent.split("/");
+      for (let index = 1; index <= parts.length; index++) targetDirectories.add(parts.slice(0, index).join("/"));
+    }
+    for (const entry of descendants) {
+      let parent = pathDirname(entry.path);
+      while (parent !== "" && parent !== from && isInside(from, parent)) {
+        targetDirectories.add(`${to}${parent.slice(from.length)}`);
+        parent = pathDirname(parent);
+      }
+    }
+    this.database.tx(() => {
+      const created = new Set<string>();
+      for (const entry of descendants) {
+        const remainder = entry.path.slice(from.length);
+        const target = `${to}${remainder}`;
+        this.commitOp({ kind: "path.remove", file_id: entry.file_id, path: entry.path });
+        this.commitOp({ kind: "path.register", file_id: entry.file_id, path: target });
+      }
+      for (const directory of explicitDirs) {
+        this.commitOp({ kind: "directory.remove", path: directory.path });
+      }
+      for (const directory of targetDirectories) {
+        if (created.has(pathKey(directory))) continue;
+        created.add(pathKey(directory));
+        this.commitOp({ kind: "directory.create", path: directory });
+      }
+    });
+    for (const entry of descendants) {
+      const head = this.repository.headIds(entry.file_id)[0];
+      if (head) this.repository.queueIndexJob(entry.file_id, head, this.clock());
+    }
+    await this.processIndexJobs();
+    return { moved: descendants.length };
   }
 
   /** Deletes an empty directory record; non-empty directories are refused. */
@@ -1316,7 +1383,7 @@ export class Vault {
       // substring scan over the shadow table when any term is short or no FTS
       // hit was found at all.
       if (hits.size === 0 || terms.some((term) => [...term].length < 3)) {
-        for (const row of this.repository.searchDocsLikeAll(terms, 200)) {
+        for (const row of this.repository.searchDocsLikeAll(terms, Math.min(limit * 2, 200))) {
           if (!hits.has(row.file_id)) hits.set(row.file_id, { snippet: row.snippet, rank: 1e8 });
         }
       }
@@ -1590,6 +1657,10 @@ export class Vault {
       }
     }
     const orphanObjects: string[] = [];
+    const locationByObject = new Map<string, string>();
+    for (const row of this.repository.db.all<{ storage_object_id: string; chunk_id: string }>("SELECT storage_object_id, chunk_id FROM chunk_locations")) {
+      locationByObject.set(row.storage_object_id, row.chunk_id);
+    }
     const objectDir = path.join(this.dir, "objects");
     const walk = async (dir: string): Promise<void> => {
       let entries: import("node:fs").Dirent[];
@@ -1603,8 +1674,8 @@ export class Vault {
         if (entry.isDirectory()) await walk(full);
         else if (entry.isFile()) {
           const id = entry.name;
-          const known = this.repository.db.get<{ chunk_id: string }>("SELECT chunk_id FROM chunk_locations WHERE storage_object_id = ? LIMIT 1", id);
-          if (!known || !referenced.has(known.chunk_id)) orphanObjects.push(id);
+          const chunkId = locationByObject.get(id);
+          if (!chunkId || !referenced.has(chunkId)) orphanObjects.push(id);
         }
       }
     };

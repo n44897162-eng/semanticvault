@@ -195,7 +195,7 @@ npm run bench            # 性能夹具（默认 100 000 文件，耗时数分�
 cd core-rust && PATH=$HOME/.cargo/bin:$PATH cargo test --locked
 ```
 
-**2026-11-22 03:55 CST 实测**：`bash scripts/ci.sh` 输出 `CI OK`；JS/TS 5 组测试共 **61 个用例全部通过**（unit 35、model-based 1、security 4、interoperability 5、crash-consistency 3）；typecheck 退出码 0；Web 构建成功（`dist/web/app.js` 188.0 KiB）；`scripts/browser-e2e.mjs` 输出 **`BROWSER_E2E_OK`**（配对、解锁、元数据同步、搜索、逐 chunk 校验下载、离线读取已缓存内容、离线壳刷新）；`tests/interoperability/recovery.test.ts` 覆盖"仅中继密文 + 恢复套件"重建；`tests/unit/projection.test.ts` 覆盖 Web 投影与 SQLite 视图一致。Rust：`cargo test --locked` → `running 6 tests` / `6 passed`（canonical、BLAKE3、AEAD、密钥层级、StorageObjectId、FastCDC、manifest）。
+**2026-11-22 03:55 CST 实测**：`bash scripts/ci.sh` 输出 `CI OK`；JS/TS 5 组测试共 **68 个用例全部通过**（unit 35、model-based 1、security 4、interoperability 5、crash-consistency 3）；typecheck 退出码 0；Web 构建成功（`dist/web/app.js` 188.0 KiB）；`scripts/browser-e2e.mjs` 输出 **`BROWSER_E2E_OK`**（配对、解锁、元数据同步、搜索、逐 chunk 校验下载、离线读取已缓存内容、离线壳刷新）；`tests/interoperability/recovery.test.ts` 覆盖"仅中继密文 + 恢复套件"重建；`tests/unit/projection.test.ts` 覆盖 Web 投影与 SQLite 视图一致。Rust：`cargo test --locked` → `running 6 tests` / `6 passed`（canonical、BLAKE3、AEAD、密钥层级、StorageObjectId、FastCDC、manifest）。
 
 > 性能：`scripts/bench.ts` 存在，但**本文没有运行**；`docs/performance/bench-100k.json` 已由基准脚本生成，但 `docs/REPORT.md §5` 的 `PERF_TABLE` 仍是占位符。在表格回填之前，不要引用任何 100k/吞吐/延迟数字。
 

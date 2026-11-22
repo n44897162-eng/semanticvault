@@ -54,8 +54,8 @@ CI 命令：`bash scripts/ci.sh`（包含类型检查、5 组测试、向量冻�
 ```
 == typecheck ==
 == unit + model + crash + security + interoperability ==
-ℹ tests 61
-ℹ pass 61
+ℹ tests 68
+ℹ pass 68
 ℹ fail 0
 == vectors are frozen ==
 == sbom ==
@@ -80,15 +80,17 @@ CI OK
 
 | 指标 | 实测 | 预算 | 结果 |
 | --- | ---: | ---: | :---: |
-| 冷却启动（100k 元数据，打开 + 首次全量列表 P95） | 2680 ms | 5000 ms | ✅ |
-| 路径检索 P95 | 80.3 ms | 200 ms | ✅ |
-| 全文检索（FTS5）P95 | 96.2 ms | 500 ms | ✅ |
-| 标签过滤 P95 | 3.6 ms | 200 ms | ✅ |
+| 冷却启动（100k 元数据，打开 + 首次全量列表 P95） | 3541 ms | 5000 ms | ✅ |
+| 路径检索 P95 | 46.1 ms | 200 ms | ✅ |
+| 全文检索（FTS5）P95 | 64.1 ms | 500 ms | ✅ |
+| 标签过滤 P95 | 4.8 ms | 200 ms | ✅ |
+| 中文短查询（2 字，LIKE 回退）P95 | 36.9 ms | 500 ms | ✅ |
+| 中文多词查询 P95 | 51.5 ms | 500 ms | ✅ |
 | 同步状态扫描（一次聚合） | 0.1 ms | — | ✅ |
-| 64 MiB 导入吞吐（每 chunk fsync + 读回校验） | 6.6 MiB/s | 无硬预算，记录基线 | — |
-| 基准进程峰值 RSS | 959 MiB | < 1024 MiB | ✅ |
+| 64 MiB 导入吞吐（每 chunk fsync + 读回校验） | 6.5 MiB/s | 无硬预算，记录基线 | — |
+| 基准进程峰值 RSS | 968 MiB | < 1024 MiB | ✅ |
 
-语料：100,000 个文件；seed 92044 ms；环境：Node v24.22.3、4 vCPU、968 MiB 进程 RSS（结果生成时）。
+语料：100,000 个文件；seed 95334 ms；环境：Node v24.22.3、4 vCPU、961 MiB 进程 RSS（结果生成时）。
 
 原始结果：[bench-100k.json](performance/bench-100k.json)。方法见 [performance/README.md](performance/README.md)。
 
@@ -208,3 +210,21 @@ SV_PASSPHRASE='…' node apps/cli/main.ts init ./vault
 - **Web 全文检索（已缓存范围）**：下载并验证文本后建立内存索引（不落盘），路径/标签/正文统一过滤；真实 Chrome E2E 断言正文命中并渲染。
 - **中继 TLS**：`--tls-cert/--tls-key` 启用 HTTPS；自签证书集成测试通过。未启用时仍应只监听 loopback 或置于受信反向代理后。
 - **限制更新**：Web 全文范围仅限当前标签页已缓存文件（刷新后需重新下载）；中继限速仍为内存令牌桶；元数据日志按设计不回收（没有全设备 ACK 前不做不安全 GC）。
+
+## 14. 服务/CLI 边界修复与查询优化（本轮）
+
+- **虚拟盘句柄语义**：O_RDWR 在首次写入前读取会拿到基础内容（惰性预取）；`unlink` 后 close 不再复活文件名；`rename` 后未提交句柄跟随新名字（含目录子树）；父路径是文件时返回 `ENOTDIR`；创建但未提交的文件在服务视图中立即可见（可 stat/unlink/rename）。
+- **目录重命名**：`Vault.renameDirectory` 移动整棵子树（文件路径 + 显式目录记录，目录记录去重），FUSE 与 CLI `sv mv` 均支持。
+- **原子替换**：目标存在未解决内容冲突时拒绝覆盖（`CONTENT_CONFLICT`）；解决后按目标文件生成新版本，保留 FileId。
+- **CLI**：`sv import` 支持一次多个文件（`--to` 作为前缀）；`sv mv` 覆盖已存在路径时按 POSIX 语义替换（目标获得新版本）；`sv cat` 支持 fileId。
+- **性能**：service `stat` 不再为每个属性查询触发全量目录列举；chunk 解密与版本布局加入有界 LRU；verify 的孤儿对象检查改为一次加载映射；短查询回退限制水合数量；新增中文短查询基准。
+- **测试**：修复 UUID 断言偶发失败（组内出现 `-4`）；新增服务句柄语义、未提交重命名覆盖、原子替换冲突等用例；当前 66/66。
+
+## 15. 第四轮审计补充
+
+- 虚拟盘：`..` 的 inode 修正；目录重命名要求目标父目录存在并创建父链；服务端 `--relay` 打通 RemoteOnly 按需下载（真实中继测试）。
+- 句柄语义：O_RDWR 首次写前读、unlink 后 close 不复活、rename/目录 rename 跟踪未提交句柄、父路径为文件返回 ENOTDIR；新增 4 个服务测试 + FUSE 覆盖。
+- CLI：批量导入、`mv` 覆盖替换、`cat <fileId>`；README/BUGLOG 同步。
+- 性能：service stat 不再全量列目录；chunk/layout LRU；verify 孤儿检查一次加载映射；新增中文短查询基准（2 字 36.9 ms / 多词 51.5 ms）。
+- 基准（无并发干扰）：冷启动 3541 ms、路径 46.1 ms、全文 64.1 ms、标签 4.8 ms、CJK 36.9/51.5 ms、峰值 RSS 968 MiB；全部在预算内。
+- 说明：100k 冷启动余量约 1.5 s；RSS 接近 1 GiB，属本机 4 GiB 环境的实测边界，未用无限内存掩盖。

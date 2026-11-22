@@ -43,7 +43,8 @@ test("ids round-trip and validate", () => {
   assert.match(vaultId, /^vlt_[0-9a-f]{32}$/);
   const fileId = newFileId();
   assert.ok(isFileId(fileId));
-  assert.ok(!isFileId(fileId.replace(/-4/, "-1")));
+  // Mutate the version nibble explicitly: the string may contain another "-4".
+  assert.ok(!isFileId(`${fileId.slice(0, 14)}1${fileId.slice(15)}`));
   const bytes = new Uint8Array([0, 1, 254, 255]);
   assert.deepEqual(hexToBytes(bytesToHex(bytes)), bytes);
   assert.deepEqual(base64UrlDecode(base64UrlEncode(bytes)), bytes);
