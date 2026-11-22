@@ -206,6 +206,12 @@ export class MemoryRelay {
         record.objects.set(storageObjectId, Uint8Array.from(bytes));
         return { created: true };
       },
+      async headObject(storageObjectId: string): Promise<number> {
+        const record = check();
+        const bytes = record.objects.get(storageObjectId);
+        if (!bytes) throw new SvError("NOT_FOUND", "object not found");
+        return bytes.length;
+      },
       async getObject(storageObjectId: string): Promise<Uint8Array> {
         const record = check();
         const bytes = record.objects.get(storageObjectId);

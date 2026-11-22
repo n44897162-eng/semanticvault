@@ -188,6 +188,21 @@ async function main() {
     if (!binBytes.equals(Buffer.from(binPayload))) throw new Error("downloaded binary content mismatch");
     log("verified download", `${textBytes.length}B + ${binBytes.length}B`);
 
+    // Full-text search over content downloaded in this tab (the note body has
+    // "数据" which is absent from its path and tags).
+    const bodyHits = await cdp.evaluate("SV.search('数据')");
+    if (bodyHits.length !== 1 || bodyHits[0].fileId !== note.fileId) throw new Error(`expected one full-text hit, got ${JSON.stringify(bodyHits)}`);
+    const domFullText = await cdp.evaluate(`(() => {
+      const input = document.getElementById('search');
+      input.value = '数据';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      const rows = document.querySelectorAll('#file-list li').length;
+      input.value = ''; input.dispatchEvent(new Event('input', { bubbles: true }));
+      return rows;
+    })()`);
+    if (domFullText !== 1) throw new Error(`expected 1 DOM row for full-text search, got ${domFullText}`);
+    log("full-text search (cached)", "1 hit");
+
     // Enable persisted unlock (explicit opt-in) so the offline reload can be
     // tested; the app asks for confirmation, which we auto-accept in this test.
     await cdp.evaluate(`(() => {

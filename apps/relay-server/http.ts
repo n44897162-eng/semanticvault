@@ -6,6 +6,7 @@
 // never sees plaintext paths, names, tags, notes or content.
 
 import * as http from "node:http";
+import * as https from "node:https";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
@@ -20,6 +21,7 @@ import { DEFAULT_RELAY_LIMITS, RelayStore, type RelayConfig } from "./store.ts";
 
 export interface RelayServerOptions {
   readonly port: number;
+  readonly tls?: { readonly key: string; readonly cert: string };
   readonly host?: string;
   readonly dataDir: string;
   readonly webRoot?: string;
@@ -90,16 +92,19 @@ export class RelayServer {
       now: this.now,
     });
     this.webRoot = options.webRoot ? path.resolve(options.webRoot) : null;
-    this.server = http.createServer((req, res) => {
+    const handler = (req: http.IncomingMessage, res: http.ServerResponse): void => {
       void this.handle(req, res);
-    });
+    };
+    this.server = options.tls
+      ? (https.createServer({ key: options.tls.key, cert: options.tls.cert }, handler) as unknown as http.Server)
+      : http.createServer(handler);
     this.server.keepAliveTimeout = 30_000;
   }
 
   get url(): string {
     const address = this.server.address();
     const port = typeof address === "object" && address ? address.port : this.options.port;
-    return `http://${this.options.host ?? "127.0.0.1"}:${port}`;
+    return `${this.options.tls ? "https" : "http"}://${this.options.host ?? "127.0.0.1"}:${port}`;
   }
 
   async listen(): Promise<void> {

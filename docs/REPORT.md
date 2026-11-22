@@ -21,6 +21,9 @@
 | 跨端 test vectors | 已冻结，Node 与 Rust 双方逐字节通过 | `fixtures/reference-data/vectors-v1.json`、`tests/interoperability/vectors.test.ts`、`core-rust/tests/vectors.rs` |
 | Rust 协议核心（canonical/密钥/AEAD/FastCDC/manifest） | 已实现并通过跨语言向量 | `core-rust/`（`cargo test`：6 passed） |
 | POSIX 虚拟盘（FUSE，真实挂载） | 已实现并测试 | `tests/interoperability/fuse.test.ts`（`scripts/build-fuse.sh`） |
+| chunk 内断点续传 | 已实现并测试 | `tests/interoperability/http-relay.test.ts` |
+| Web 已缓存全文检索 | 已实现并测试 | `scripts/browser-e2e.mjs` |
+| 中继可选 TLS | 已实现并测试 | `tests/interoperability/http-relay.test.ts` |
 | Windows WinFsp VFS | **NOT_RUN**（无 Windows/工具链） | 见 §6 与 `docs/protocol/capability-matrix.md` |
 | Android DocumentsProvider | **NOT_RUN**（无 Android SDK/真机） | 见 §6 |
 | Linux FUSE 挂载 | 已实现（POSIX 参考虚拟盘；Windows 仍需 WinFsp） | 见 §11 |
@@ -51,8 +54,8 @@ CI 命令：`bash scripts/ci.sh`（包含类型检查、5 组测试、向量冻�
 ```
 == typecheck ==
 == unit + model + crash + security + interoperability ==
-ℹ tests 59
-ℹ pass 59
+ℹ tests 61
+ℹ pass 61
 ℹ fail 0
 == vectors are frozen ==
 == sbom ==
@@ -198,3 +201,10 @@ SV_PASSPHRASE='…' node apps/cli/main.ts init ./vault
 - 自动化测试 `tests/interoperability/fuse.test.ts` 真实挂载后覆盖：创建、读、追加、嵌套目录、rename、编辑器式“临时文件 + rename 覆盖”（断言 FileId 不变、版本数 +1）、1.5 MB 文件 sha256 往返、`truncate`、`cp`、`rm`、`rmdir`、卸载后独立 `verify(deep)`。
 - 修复的实际缺陷：根目录列表把嵌套文件当直接子项；release 异步导致旧 staging 覆盖后续 truncate；打开 >1 MiB 文件时预取被读上限截断（会截短文件）；ftruncate 与 close 提交竞态；提交后错误丢弃 inode 映射导致属性 `?`。
 - 限制：Windows WinFsp 适配仍未实现（`NOT_RUN`）；rename 后短时间内核负缓存可能让紧邻的 open 失败一次（测试以轮询规避）；每次 I/O 一次 loopback 往返，不适合高吞吐数据库负载。
+
+## 13. 传输、检索与中继补全（本轮）
+
+- **chunk 内断点续传**：中继已有 Range；客户端 `headObject` + `getObject` 在中断后从已收字节继续，最终仍校验 MAC/明文 hash。测试用“第一次只返回一半”的 fetch 验证 Range 续传。
+- **Web 全文检索（已缓存范围）**：下载并验证文本后建立内存索引（不落盘），路径/标签/正文统一过滤；真实 Chrome E2E 断言正文命中并渲染。
+- **中继 TLS**：`--tls-cert/--tls-key` 启用 HTTPS；自签证书集成测试通过。未启用时仍应只监听 loopback 或置于受信反向代理后。
+- **限制更新**：Web 全文范围仅限当前标签页已缓存文件（刷新后需重新下载）；中继限速仍为内存令牌桶；元数据日志按设计不回收（没有全设备 ACK 前不做不安全 GC）。

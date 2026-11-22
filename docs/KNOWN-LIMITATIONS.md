@@ -22,7 +22,7 @@
 | A1b | 许可证 | **未声明** | 仓库没有 LICENSE 文件；`core-rust/Cargo.toml` 的许可证字段已移除，避免在缺少许可证文本时作出声明。版权方确认前默认保留所有权利 |
 | A2 | Windows（WinFsp 虚拟盘 + 服务 + UI） | **未实现（NOT_RUN）** | `apps/` 无 Windows 代码；需要 WinFsp、长路径、大小写、Office 保存模式等，见 [能力矩阵 §5](protocol/capability-matrix.md#5-windowsnot_run需要什么) |
 | A3 | Android（DocumentsProvider / SAF / Keystore） | **未实现（NOT_RUN）** | 无 Android 工程；见 [能力矩阵 §6](protocol/capability-matrix.md#6-androidnot_run需要什么) |
-| A4 | Web 端 | **已实现（只读），仅 headless Chromium 实测** | `apps/web-app/*` + `core/crdt/projection.ts` + `dist/web/`；`scripts/browser-e2e.mjs` 输出 `BROWSER_E2E_OK`。限制见 [B24–B32](#b-核心与协议) |
+| A4 | Web 端 | **已实现（只读，含已缓存文本全文检索），仅 headless Chromium 实测** | `apps/web-app/*` + `core/crdt/projection.ts` + `dist/web/`；`scripts/browser-e2e.mjs` 输出 `BROWSER_E2E_OK`。限制见 [B24–B32](#b-核心与协议) |
 | A4a | Web 写入 / 导入 / 删除 / 冲突解决 | **未实现（NOT_RUN）** | P0 Web 只读；UI 没有创建/上传/重命名/删除/解决冲突入口 |
 | A4b | Web 浏览器矩阵 | **仅 Chromium headless** | 未在 Firefox/Safari/真实 GUI Chrome 上测试；OPFS 在这些浏览器上的行为未验证 |
 | A4c | Web WASM | **未实现（改用 JS bundle）** | `npm run build:web` 用 esbuild 打成单个 ES module（188.0 KiB），没有 `wasm32` 构建 |
@@ -37,7 +37,7 @@
 
 | # | 限制 | 状态 | 说明 |
 | --- | --- | --- | --- |
-| B1 | chunk 内断点续传 | **未实现（NOT_RUN）** | 中继 `GET object` 支持 `Range`（返回 206），但 `HttpRelayClient.getObject` 总是整对象下载，`SyncEngine` 不使用 Range。chunk 级重传已实现（失败重下整个 chunk） |
+| B1 | chunk 内断点续传 | **已实现（客户端）** | `HttpRelayClient.getObject` 先 HEAD 取长度，失败后用 `Range: bytes=<received>-` 续传并校验完整对象；测试覆盖人为截断后的续传 |
 | B2 | chunk 压缩 | **未实现（P0 明确禁用）** | `stored_size == plain_size + 41` 是硬校验；加压缩需新格式版本与协议评审 |
 | B3 | 跨 Vault 去重 | **不支持（设计选择）** | 不同 Vault 的 `DedupKey` 不同，`StorageObjectId` 不同；避免内容存在性 oracle |
 | B4 | 隐藏文件大小/访问模式 | **未实现** | 对象大小 = 明文 + 41；中继可见 |
@@ -77,7 +77,7 @@
 | C1 | 恢复套件（recovery kit） | **已实现并端到端测试** | `sv recovery-kit` / `sv recover`；`tests/interoperability/recovery.test.ts`。限制：kit 是单点信任锚，没有轮换/销毁/多份策略，`recovery_hash` 为空的老 Vault 无法恢复 |
 | C2 | CLI 多设备 join | **已实现，未端到端自动化测试** | `sv device invite` + `sv pair request|grant|accept`；本机手工实测成功（加入后 `initial sync: fetched 3, applied 3`），但无自动化用例 |
 | C3 | 中继恢复后的自动重传 | **未实现** | 客户端把操作标记 `uploaded=1` 后不再重传；中继回滚/换新中继会造成静默分歧。没有 `--reupload` 或 head 对比命令 |
-| C4 | 中继 TLS | **未实现** | 只有 HTTP；必须放在 TLS 反向代理或加密隧道后 |
+| C4 | 中继 TLS | **已实现（可选）** | `--tls-cert/--tls-key` 启用 HTTPS；未配置时应只监听 loopback 或置于受信反向代理后 |
 | C5 | 中继配额/限速配置 | **仅代码** | `main.ts` 没有配额参数；改默认值必须改代码或用 `RelayServer({limits})` |
 | C6 | 中继指标 / Prometheus | **未实现** | 只有 `/health` 与 `/v1/diagnostics`（Vault 数） |
 | C7 | 中继对象删除/GC API | **未实现** | 只能停服手工删；无"删除证明" |
@@ -97,7 +97,7 @@
 | C21 | `pair accept` 的部分成功 | **已知缺陷** | grant 带 `relay_url` 且中继不可达时，会先创建本地 Vault，然后报 `NETWORK_UNAVAILABLE` 并以退出码 1 结束；重试同一目录会 `ALREADY_EXISTS`，需换目录或手工继续 |
 | C22 | 配对邀请的一次性 | **仅库级** | `pairing_invites` 表无写入者；CLI 靠文件传递，邀请过期仍可能被重复 `grant`（`completePairing` 只校验 TTL 与确认码） |
 | C23 | 恢复套件的生命周期 | **未实现** | 没有轮换、销毁、多份保管、使用告警；kit + 口令泄露 = 可登记新设备（见威胁模型 T14/R13） |
-| C24 | 中继恢复端点无请求签名 | **设计现状** | `POST /v1/vaults/:id/recover` 以 proof 为凭据，不要求设备签名；proof 在明文 HTTP 上可被截获重放，必须 TLS |
+| C24 | 中继恢复端点无请求签名 | **设计现状** | `POST /v1/vaults/:id/recover` 以 proof 为凭据，不要求设备签名；proof 在明文 HTTP 上可被截获重放，生产必须启用 TLS |
 | C25 | 中继限速状态 | **内存态** | 令牌桶在进程内存，重启清零；多进程/多实例之间不共享 |
 | C26 | 中继 schema 变更 | **仅 `ensureColumn`** | `recovery_hash` 通过 `ALTER TABLE` 自动补列；没有版本表/迁移序列，复杂变更需人工脚本 |
 

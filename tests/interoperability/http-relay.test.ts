@@ -193,3 +193,81 @@ test("http relay: an offline revocation is propagated on the next sync", async (
     await server.close();
   }
 });
+
+test("http relay: object downloads resume from the last received byte", async () => {
+  const { server, url } = await startRelay();
+  try {
+    const vault = await Vault.create({ dir: makeTmpDir("sv-resume-"), passphrase: PASSPHRASE, deviceName: "resume", kdf: TEST_KDF, chunker: TEST_CHUNKER });
+    const plainClient = new HttpRelayClient({ baseUrl: url, vaultId: vault.vaultId, deviceId: vault.deviceId, privateKey: vault.device.privateKey });
+    await plainClient.createVault(Buffer.from(vault.device.publicKey).toString("base64url"), "resume");
+    const payload = new Rng("resume-payload").bytes(300_000);
+    const source = path.join(makeTmpDir("sv-resume-src-"), "r.bin");
+    fs.writeFileSync(source, payload);
+    const imported = await vault.importFile(source, { path: "r.bin" });
+    const engine = new SyncEngine(vault, plainClient);
+    assert.equal((await engine.runOnce()).ok, true);
+    const chunk = vault.repo.versionChunks(imported.versionId)[1] ?? vault.repo.versionChunks(imported.versionId)[0]!;
+    const location = vault.repo.chunkState(chunk.chunk_id, vault.deviceId)!;
+    const sealed = await vault.objects.readSealed(location.storage_object_id);
+    assert.equal(await plainClient.headObject(location.storage_object_id), sealed.length);
+
+    // First GET is artificially cut in half (status 206); the client must ask for
+    // the remainder with a Range header and still assemble the exact object.
+    let objectGets = 0;
+    const ranges: string[] = [];
+    const flakyFetch: typeof fetch = async (input, init) => {
+      const requestUrl = String(input);
+      if (!requestUrl.includes("/objects/") || init?.method === "HEAD") return fetch(input, init);
+      const headers = new Headers(init?.headers);
+      const range = headers.get("range");
+      if (range) ranges.push(range);
+      objectGets++;
+      if (objectGets === 1 && !range) {
+        const half = sealed.subarray(0, Math.floor(sealed.length / 2));
+        return new Response(half as unknown as BodyInit, { status: 206, headers: { "content-length": String(half.length) } });
+      }
+      return fetch(input, init);
+    };
+    const resumable = new HttpRelayClient({
+      baseUrl: url, vaultId: vault.vaultId, deviceId: vault.deviceId, privateKey: vault.device.privateKey,
+      fetchImpl: flakyFetch,
+    });
+    const downloaded = await resumable.getObject(location.storage_object_id);
+    assert.equal(Buffer.compare(Buffer.from(downloaded), Buffer.from(sealed)), 0, "resumed object must equal the stored ciphertext");
+    assert.ok(ranges.some((value) => value.startsWith("bytes=")), "a Range request was used after the interruption");
+    assert.ok(objectGets >= 2);
+    await vault.lock();
+  } finally {
+    await server.close();
+  }
+});
+
+test("http relay: optional TLS serves the same API", async (t) => {
+  let cert: string;
+  let key: string;
+  const dir = makeTmpDir("sv-tls-");
+  try {
+    const { execFileSync } = await import("node:child_process");
+    execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", path.join(dir, "key.pem"), "-out", path.join(dir, "cert.pem"), "-days", "1", "-subj", "/CN=localhost"], { stdio: "ignore" });
+    cert = fs.readFileSync(path.join(dir, "cert.pem"), "utf8");
+    key = fs.readFileSync(path.join(dir, "key.pem"), "utf8");
+  } catch {
+    t.skip("openssl unavailable");
+    return;
+  }
+  const server = new RelayServer({ port: 0, host: "127.0.0.1", dataDir: makeTmpDir("sv-tls-data-"), quiet: true, tls: { cert, key } });
+  await server.listen();
+  try {
+    assert.ok(server.url.startsWith("https://"));
+    const { get } = await import("node:https");
+    const status = await new Promise<number>((resolve, reject) => {
+      get(`${server.url}/health`, { rejectUnauthorized: false }, (response) => {
+        response.resume();
+        resolve(response.statusCode ?? 0);
+      }).on("error", reject);
+    });
+    assert.equal(status, 200);
+  } finally {
+    await server.close();
+  }
+});

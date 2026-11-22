@@ -15,6 +15,7 @@ import { generateDeviceKeypair, type DeviceKeypair } from "../../core/crypto/dev
 import { beginJoin, finishJoin, type JoinerState, type PairingGrant, type PairingInvite } from "../../core/crypto/pairing.ts";
 import { HttpRelayClient } from "../../core/sync-engine/relay-client.ts";
 import { Projection, type ProjectedEntry, type ProjectedVersion } from "../../core/crdt/projection.ts";
+import { extractText, isIndexableText } from "../../core/indexer/text.ts";
 import { kmac } from "../../core/cas/ids.ts";
 import {
   cacheObject, cacheSizeBytes, loadEnvelopes, loadObject, opfsAvailable, storeEnvelope,
@@ -46,6 +47,9 @@ const $ = <T extends HTMLElement>(id: string): T => {
 let session: Session | null = null;
 let selected: string | null = null;
 let lastEntries: ProjectedEntry[] = [];
+// Full-text index of files whose plaintext has been downloaded in this tab.
+// Nothing is persisted: closing the tab discards it (P0 Web is read-only).
+const textIndex = new Map<string, { versionId: string; text: string }>();
 let broadcast: BroadcastChannel | null = null;
 
 function setStatus(text: string, kind: "info" | "error" = "info"): void {
@@ -233,11 +237,7 @@ function render(): void {
   const entries = session.projection.listEntries();
   lastEntries = entries;
   const query = $<HTMLInputElement>("search").value.trim();
-  const filtered = query.length === 0 ? entries : entries.filter((entry) => {
-    if ((entry.path ?? "").toLowerCase().includes(query.toLowerCase())) return true;
-    if (entry.tags.some((tag) => tag.toLowerCase().includes(query.toLowerCase()))) return true;
-    return false;
-  });
+  const filtered = query.length === 0 ? entries : entries.filter((entry) => matchesQuery(entry, query));
   const list = $<HTMLUListElement>("file-list");
   list.replaceChildren();
   for (const entry of filtered) {
@@ -266,7 +266,7 @@ function render(): void {
   }
   if (filtered.length === 0) {
     const empty = document.createElement("li");
-    empty.textContent = query.length > 0 ? "没有匹配项" : "此 Vault 还没有文件";
+    empty.textContent = query.length > 0 ? "没有匹配项（全文检索范围仅限本标签页已缓存的文本文件）" : "此 Vault 还没有文件";
     list.appendChild(empty);
   }
 
@@ -284,6 +284,15 @@ function render(): void {
   }
   $<HTMLButtonElement>("download-selected").disabled = selected === null;
   renderDetail();
+}
+
+function matchesQuery(entry: ProjectedEntry, query: string): boolean {
+  const needle = query.toLowerCase();
+  if ((entry.path ?? "").toLowerCase().includes(needle)) return true;
+  if (entry.tags.some((tag) => tag.toLowerCase().includes(needle))) return true;
+  const indexed = textIndex.get(entry.fileId);
+  if (indexed && indexed.versionId === entry.versionId && indexed.text.toLowerCase().includes(needle)) return true;
+  return false;
 }
 
 function renderDetail(): void {
@@ -354,6 +363,11 @@ async function downloadFile(entry: ProjectedEntry): Promise<Uint8Array> {
     offset += part.length;
   }
   if (blake3Hex(content) !== version.contentBlake3) throw new SvError("HASH_MISMATCH", "file content failed verification");
+  const entryPath = entry.path ?? "";
+  if (isIndexableText(version.contentType, entryPath) && !version.contentType.startsWith("image/")) {
+    const extracted = extractText(content);
+    if (!extracted.binary) textIndex.set(entry.fileId, { versionId: version.versionId, text: extracted.text.slice(0, 256 * 1024) });
+  }
   return content;
 }
 
@@ -528,6 +542,7 @@ function wire(): void {
       return downloadFile(entry);
     },
     stats: () => session?.projection.stats() ?? { ops: 0, deferred: 0, files: 0, devices: 0 },
+    search: (text: string): ProjectedEntry[] => session ? session.projection.listEntries().filter((entry) => matchesQuery(entry, text)) : [],
     status: () => $("status").textContent,
   };
 }

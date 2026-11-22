@@ -5,6 +5,7 @@
 // outbound network access.
 
 import { RelayServer } from "./http.ts";
+import * as fs from "node:fs";
 
 interface RelayArgs {
   port: number;
@@ -12,6 +13,8 @@ interface RelayArgs {
   dataDir: string;
   webRoot?: string;
   quiet: boolean;
+  tlsCert?: string;
+  tlsKey?: string;
 }
 
 function parseArgs(argv: readonly string[]): RelayArgs {
@@ -28,6 +31,8 @@ function parseArgs(argv: readonly string[]): RelayArgs {
       case "--host": args.host = next(); break;
       case "--data": args.dataDir = next(); break;
       case "--web": args.webRoot = next(); break;
+      case "--tls-cert": args.tlsCert = next(); break;
+      case "--tls-key": args.tlsKey = next(); break;
       case "--quiet": args.quiet = true; break;
       case "--help":
         process.stdout.write("semanticvault relay: --port <n> --host <addr> --data <dir> --web <dir> [--quiet]\n");
@@ -42,12 +47,16 @@ function parseArgs(argv: readonly string[]): RelayArgs {
 }
 
 const args = parseArgs(process.argv.slice(2));
+if ((args.tlsCert === undefined) !== (args.tlsKey === undefined)) throw new Error("--tls-cert and --tls-key must be provided together");
 const server = new RelayServer({
   port: args.port,
   host: args.host,
   dataDir: args.dataDir,
   ...(args.webRoot ? { webRoot: args.webRoot } : {}),
   quiet: args.quiet,
+  ...(args.tlsCert && args.tlsKey
+    ? { tls: { cert: fs.readFileSync(args.tlsCert, "utf8"), key: fs.readFileSync(args.tlsKey, "utf8") } }
+    : {}),
 });
 
 await server.listen();

@@ -37,7 +37,8 @@
 - [27. 打开 >1MiB 文件时预取被读上限截断](#27-打开-1mib-文件时预取被读上限截断)
 - [28. ftruncate 与 close 提交竞态 / 提交后 inode 失效 / launcher 路径错误](#28-ftruncate-与-close-提交竞态--提交后-inode-失效--launcher-路径错误)
 - [29. 原子替换丢失目标 FileId 与版本历史](#29-原子替换丢失目标-fileid-与版本历史)
-- [30. 回归测试总表](#30-回归测试总表)
+- [30. 传输/检索/中继能力补全（续传、Web 全文、TLS）](#30-传输检索中继能力补全续传web-全文tls)
+- [31. 回归测试总表](#31-回归测试总表)
 
 ## 1. manifest 重建时丢失 `created_by`
 
@@ -616,7 +617,22 @@ FUSE 集成测试（truncate 后 stat/内容）、`scripts/build-fuse.sh` + laun
 **回归**
 FUSE 集成测试断言 FileId 不变、版本数 +1。
 
-## 30. 回归测试总表
+## 30. 传输/检索/中继能力补全（续传、Web 全文、TLS）
+
+**症状/缺口**
+- 大对象下载中断后只能整块重下（任务书要求任意字节中断可恢复）；
+- Web 检索只有路径/标签，正文全文缺失；
+- 中继只能 HTTP，生产部署必须外挂代理。
+
+**修复**
+- `HttpRelayClient.headObject` + `getObject` 使用 `Range: bytes=<received>-` 续传，最终对象仍走 MAC/hash 校验；用人为截断的 fetch 测试；
+- Web 在下载并验证文本文件后建立**本标签页内存全文索引**（不落盘），搜索覆盖已缓存正文；真实 Chrome 测试断言正文命中；
+- 中继 `--tls-cert/--tls-key` 启用 HTTPS，返回 `https://` URL；集成测试用自签证书验证 `/health`。
+
+**回归**
+`tests/interoperability/http-relay.test.ts` → `object downloads resume...`、`optional TLS serves the same API`；`scripts/browser-e2e.mjs` → `full-text search (cached)`。
+
+## 31. 回归测试总表
 
 | # | 问题 | 关键回归测试 |
 | --- | --- | --- |
@@ -649,6 +665,7 @@ FUSE 集成测试断言 FileId 不变、版本数 +1。
 | 27 | 1MiB 预取截断 | 同上（1.5MB 往返） |
 | 28 | ftruncate/inode/launcher | 同上 |
 | 29 | 原子替换身份 | 同上（FileId/版本断言） |
+| 30 | 续传/Web 全文/TLS | `object downloads resume...`；`optional TLS...`；浏览器 E2E |
 
 **复跑命令**（Node 24 需要 glob，不能用目录）：
 
@@ -660,4 +677,4 @@ node --test 'tests/interoperability/*.test.ts'
 node --test 'tests/crash-consistency/*.test.ts'
 ```
 
-2026-11-22 11:35 CST 全量结果：JS/TS **59/59 通过**（含真实 FUSE 挂载）；Rust `cargo test --locked` **6/6 通过**（两组命令见 README「测试」）。
+2026-11-22 11:50 CST 全量结果：JS/TS **61/61 通过**（含真实 FUSE 挂载、续传、TLS）；Rust `cargo test --locked` **6/6 通过**（两组命令见 README「测试」）。

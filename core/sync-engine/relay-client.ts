@@ -3,7 +3,7 @@
 // and ciphertext independently).
 
 import { randomBytes } from "@noble/hashes/utils.js";
-import { SvError } from "../protocol/ids-shim.ts";
+import { SvError, isSvError } from "../protocol/ids-shim.ts";
 import { base64UrlEncode, bytesToHex } from "../../packages/protocol/ids.ts";
 import { canonicalBytes } from "../../packages/protocol/canonical.ts";
 import { buildSignaturePayload, requestSigningInput } from "../../packages/protocol/request-auth.ts";
@@ -32,6 +32,7 @@ export interface RelayTransport {
   missingObjects(ids: readonly string[]): Promise<string[]>;
   putObject(storageObjectId: string, bytes: Uint8Array): Promise<{ created: boolean }>;
   getObject(storageObjectId: string): Promise<Uint8Array>;
+  headObject(storageObjectId: string): Promise<number>;
   revokeDevice(deviceId: string): Promise<void>;
   recoverDevice(proof: string, publicKeyBase64: string, name: string): Promise<void>;
 }
@@ -71,7 +72,12 @@ export class HttpRelayClient implements RelayTransport {
     this.sleep = options.sleep ?? defaultSleep;
   }
 
-  private async request(method: string, pathAndQuery: string, body?: unknown, opts: { retry?: boolean; raw?: Uint8Array } = {}): Promise<Response> {
+  private async request(
+    method: string,
+    pathAndQuery: string,
+    body?: unknown,
+    opts: { retry?: boolean; raw?: Uint8Array; extraHeaders?: Record<string, string> } = {},
+  ): Promise<Response> {
     const payloadBytes = opts.raw ?? (body === undefined ? new Uint8Array(0) : canonicalBytes(body as Record<string, unknown>));
     const bodyBytes = opts.raw ?? (body === undefined ? undefined : payloadBytes);
     const bodyHash = blake3Hex(payloadBytes);
@@ -100,6 +106,7 @@ export class HttpRelayClient implements RelayTransport {
         "x-sv-signature": base64UrlEncode(signature),
       };
       if (bodyBytes !== undefined) headers["content-type"] = "application/json";
+      for (const [name, value] of Object.entries(opts.extraHeaders ?? {})) headers[name] = value;
       try {
         const response = await this.fetchImpl(`${this.base}${pathAndQuery}`, {
           method,
@@ -211,10 +218,56 @@ export class HttpRelayClient implements RelayTransport {
     return { created: response.status === 201 };
   }
 
-  async getObject(storageObjectId: string): Promise<Uint8Array> {
-    const response = await this.request("GET", `/v1/vaults/${this.options.vaultId}/objects/${storageObjectId}`);
+  async headObject(storageObjectId: string): Promise<number> {
+    const response = await this.request("HEAD", `/v1/vaults/${this.options.vaultId}/objects/${storageObjectId}`);
     if (!response.ok) throw await this.decodeError(response);
-    return new Uint8Array(await response.arrayBuffer());
+    const length = Number(response.headers.get("content-length") ?? "0");
+    if (!Number.isSafeInteger(length) || length <= 0) throw new SvError("CORRUPT_METADATA", "relay returned an invalid object length");
+    return length;
+  }
+
+  /**
+   * Resumable object download: asks the relay for the remaining bytes after a
+   * mid-transfer failure, so a dropped connection does not restart the whole
+   * chunk.  The caller still verifies MAC and plaintext hash before adopting.
+   */
+  async getObject(storageObjectId: string): Promise<Uint8Array> {
+    const total = await this.headObject(storageObjectId);
+    if (total > 16 * 1024 * 1024) throw new SvError("UNSUPPORTED_OPERATION", "relay object exceeds the accepted size");
+    let received = 0;
+    let buffer = new Uint8Array(total);
+    const attempts = this.options.maxAttempts ?? 4;
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      try {
+        const path = `/v1/vaults/${this.options.vaultId}/objects/${storageObjectId}`;
+        const response = await this.request("GET", path, undefined, {
+          retry: false,
+          extraHeaders: received > 0 ? { range: `bytes=${received}-` } : undefined,
+        });
+        if (!response.ok) throw await this.decodeError(response);
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        if (response.status === 200 && received > 0) {
+          // Relay ignored the range: start over rather than corrupting the buffer.
+          buffer = new Uint8Array(Math.max(total, bytes.length));
+          buffer.set(bytes, 0);
+          received = bytes.length;
+        } else {
+          if (received + bytes.length > buffer.length && response.status === 206) {
+            const grown = new Uint8Array(received + bytes.length);
+            grown.set(buffer.subarray(0, received), 0);
+            buffer = grown;
+          }
+          buffer.set(bytes, received);
+          received += bytes.length;
+        }
+        if (received >= total) return buffer.subarray(0, received);
+        if (bytes.length === 0) throw new SvError("NETWORK_UNAVAILABLE", "relay returned an empty range", { retryable: true });
+      } catch (error) {
+        if (attempt + 1 >= attempts) throw isSvError(error) ? error : new SvError("NETWORK_UNAVAILABLE", String(error), { retryable: true });
+        await this.sleep(this.backoffMs(attempt));
+      }
+    }
+    throw new SvError("NETWORK_UNAVAILABLE", "object download did not complete", { retryable: true });
   }
 
   async revokeDevice(deviceId: string): Promise<void> {
