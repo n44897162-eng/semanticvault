@@ -5,3 +5,9 @@ relay-data/
 *.log
 .sv-test/
 tmp/
+
+# local runtime data
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+/vault*/

@@ -2,7 +2,7 @@
 
 **一句话定位：本地优先、内容寻址、端到端加密的个人语义数据中枢——文件内容不可变、元数据多端并发合并、冲突永不静默消失。**
 
-> 状态口径：本 README、[docs/REPORT.md](docs/REPORT.md) 与 [docs/KNOWN-LIMITATIONS.md](docs/KNOWN-LIMITATIONS.md) 必须保持同一口径。只写实际运行过的结果；未运行项标 `NOT_RUN`。性能数字以 `docs/REPORT.md §5` 为准（该表本轮尚未回填，本文不引用任何未实测数字）。
+> 状态口径：本 README、[docs/REPORT.md](docs/REPORT.md) 与 [docs/KNOWN-LIMITATIONS.md](docs/KNOWN-LIMITATIONS.md) 保持同一口径。只写实际运行过的结果；未运行项标 `NOT_RUN`。性能数字以 [REPORT §5](docs/REPORT.md) 的 100k 基准表为准。
 
 ## 目录
 
@@ -20,22 +20,22 @@
 
 | 组件 | 状态 | 证据 |
 | --- | --- | --- |
-| 核心模型 / CAS / 加密 / CRDT / SQLite 元数据 | **已实现并测试（Linux）** | `tests/unit/*`（33 个用例全绿） |
+| 核心模型 / CAS / 加密 / CRDT / SQLite 元数据 | **已实现并测试（Linux）** | `tests/unit/*` 全绿（JS/TS 总计 69 项，见 [REPORT](docs/REPORT.md)） |
 | 同步引擎（含断点依赖、pending 重放、游标） | **已实现并测试** | `tests/model-based/*`、`tests/security/*`、`tests/interoperability/*` |
 | CLI（`sv`） | **已实现并测试（本机实测）** | `apps/cli/main.ts`，本 README 中命令均已在 Linux 上实跑 |
 | 自托管中继（HTTP + SQLite + 密文对象） | **已实现并测试** | `apps/relay-server/*`，`tests/interoperability/http-relay.test.ts` |
 | 崩溃/磁盘满恢复 | **已实现并测试** | `tests/crash-consistency/crash.test.ts`（6 类崩溃点 ×2 + 3 次 SIGKILL + ENOSPC，2026-11-22 03:45 全绿） |
 | 多设备配对（库 + CLI） | **已实现并测试（库级）**；CLI 四条命令已手工走通，无自动化 CLI 测试 | `core/crypto/pairing.ts`；`tests/unit/crypto.test.ts`；`apps/cli/main.ts` |
 | 灾难恢复（恢复套件 + 中继密文） | **已实现并测试（端到端）** | `core/crypto/recovery.ts`；`sv recovery-kit` / `sv recover`；`tests/interoperability/recovery.test.ts` |
-| Windows（WinFsp 虚拟盘 + 服务 + 管理 UI） | **未实现（NOT_RUN）** | `apps/` 下无 Windows 代码 |
+
 | Android（DocumentsProvider / SAF / Keystore） | **未实现（NOT_RUN）** | 仓库无 Android 工程 |
 | Web（只读浏览 / OPFS 缓存 / 配对 / 下载校验） | **已实现并测试（headless Chrome E2E，只读）** | `apps/web-app/*`、`core/crdt/projection.ts`、`dist/web/`；`scripts/browser-e2e.mjs` 实测输出 `BROWSER_E2E_OK` |
 | POSIX 虚拟盘（FUSE） | **已实现并测试（Linux，真实挂载）**：普通 shell/编辑器式打开、写入、追加、原子替换、rename、rmdir、大文件、截断 | `apps/vault-service/` + `apps/fuse-vfs/`；`tests/interoperability/fuse.test.ts`（需要 `scripts/build-fuse.sh`） |
-| Windows（WinFsp） | **未实现（NOT_RUN）** | 无 Windows 工具链/运行环境；FUSE 适配层是同一 VFS 契约的 POSIX 参考实现 |
+| Windows（WinFsp 虚拟盘 + 服务 + UI） | **未实现（NOT_RUN）** | 无 Windows 工具链/运行环境；FUSE 适配层是同一 VFS 契约的 POSIX 参考实现 |
 | Rust 协议核心（parity crate） | **已实现并通过跨语言向量测试（6/6）**；**不是完整 Rust 核心**（同步/CRDT/SQLite/CLI 仍 TS） | `core-rust/`；`cd core-rust && PATH=$HOME/.cargo/bin:$PATH cargo test --locked` → `6 passed`；[ADR-0001](docs/adr/0001-core-language.md) |
 | 跨实现 test vectors | **已实现（冻结向量）** | `fixtures/reference-data/vectors-v1.json`（6 577 B）；`tests/interoperability/vectors.test.ts` 校验 canonical JSON/BLAKE3/AEAD/密钥层级/StorageObjectId/FastCDC/manifest |
 | SBOM | **已生成（CycloneDX 1.5）** | `sbom.cdx.json`；`scripts/sbom.mjs` 重新生成；无漏洞扫描/签名 |
-| 本地 CI 门禁 | **已实现** | `scripts/ci.sh`：typecheck → 全部测试 → vectors 冻结校验 → SBOM → Web 构建 |
+| 本地 CI 门禁 / GitHub Actions | **已实现** | `scripts/ci.sh`：typecheck → 全部测试 → vectors 冻结校验 → SBOM → Rust 6 项 → Web 构建；[`.github/workflows/ci.yml`](.github/workflows/ci.yml) 在 Ubuntu 24 + Node 24 + Rust 1.89 运行同一脚本 |
 
 ## 当前实现范围
 
@@ -121,7 +121,7 @@ npm run relay -- --port 8787 --data ./relay-data --web ./dist/web
 npm run sv -- status /tmp/sv-demo
 ```
 
-> 上述命令在本机（Linux，Node v24.22.3）已逐条实跑：`init` 生成 Vault；`import` 写入 `docs/notes.txt`；`search hello` 命中并返回片段；`verify` 输出 `integrity: OK`；`backup` → `restore-backup` 后 `cat` 内容一致、`verify` 仍为 OK；中继 `/health` 返回 `{"ok":true,...}`；`relay attach` + `sync` 返回 `"ok": true` 并上传 1 个对象/3 条操作；`npm run build:web` 产出 `dist/web/app.js`（188.0 KiB）；`scripts/browser-e2e.mjs` 在 headless Chrome 中输出 `BROWSER_E2E_OK`。
+> 上述命令在本机（Linux，Node v24.22.3）已逐条实跑：`init` 生成 Vault；`import` 写入 `docs/notes.txt`；`search hello` 命中并返回片段；`verify` 输出 `integrity: OK`；`backup` → `restore-backup` 后 `cat` 内容一致、`verify` 仍为 OK；中继 `/health` 返回 `{"ok":true,...}`；`relay attach` + `sync` 返回 `"ok": true` 并上传 1 个对象/3 条操作；`npm run build:web` 产出 `dist/web/app.js`（191 KiB）；`scripts/browser-e2e.mjs` 在 headless Chrome 中输出 `BROWSER_E2E_OK`。
 >
 > 配对流程实测：`device invite` → `pair request`（打印确认码）→ `pair grant` → `pair accept` 成功加入，输出 `initial sync: fetched 3, applied 3`；新设备看到 `docs/notes.txt` 状态为 `[remote]`，`cat` 在未下载时按预期报 `REMOTE_ONLY`。
 >
@@ -178,26 +178,26 @@ semanticvault/
 测试脚本已与 `package.json` 对齐（Node 24 的 `node --test` 在本机不接受目录参数，脚本统一用 glob）：
 
 ```bash
-npm test                 # 单测（33 个用例）
+npm test                 # 单测（node --test tests/unit/*.test.ts）
 npm run test:model       # 3 设备模型同步
 npm run test:crash       # 崩溃一致性 / 磁盘满
 npm run test:security    # 恶意中继 / 重放 / 配额
-npm run test:interop     # 真实 HTTP 中继 + 冻结向量 + 灾难恢复
-npm run test:all         # = bash scripts/ci.sh（typecheck + 全部测试 + 向量冻结 + SBOM + Web 构建）
+npm run test:interop     # 真实 HTTP 中继/服务/FUSE + 冻结向量 + 灾难恢复
+npm run test:all         # = bash scripts/ci.sh（typecheck + 全部测试 + 向量冻结 + SBOM + Rust + Web 构建）
 npm run typecheck
 npm run build:web
 npm run test:browser     # headless Chrome E2E（需要 google-chrome/chromium）
 npm run vectors          # 重新生成并对照 fixtures/reference-data/vectors-v1.json
 npm run sbom             # 重新生成 sbom.cdx.json
-npm run bench            # 性能夹具（默认 100 000 文件，耗时数分钟；结果写入 docs/performance/；本文未运行）
+npm run bench            # 100k 性能基准（约 2–3 分钟；结果写入 docs/performance/）
 
 # Rust 协议 parity crate 的跨语言向量测试（需要把 ~/.cargo/bin 加入 PATH）
 cd core-rust && PATH=$HOME/.cargo/bin:$PATH cargo test --locked
 ```
 
-**2026-11-22 03:55 CST 实测**：`bash scripts/ci.sh` 输出 `CI OK`；JS/TS 5 组测试共 **69 个用例全部通过**（unit 35、model-based 1、security 4、interoperability 5、crash-consistency 3）；typecheck 退出码 0；Web 构建成功（`dist/web/app.js` 188.0 KiB）；`scripts/browser-e2e.mjs` 输出 **`BROWSER_E2E_OK`**（配对、解锁、元数据同步、搜索、逐 chunk 校验下载、离线读取已缓存内容、离线壳刷新）；`tests/interoperability/recovery.test.ts` 覆盖"仅中继密文 + 恢复套件"重建；`tests/unit/projection.test.ts` 覆盖 Web 投影与 SQLite 视图一致。Rust：`cargo test --locked` → `running 6 tests` / `6 passed`（canonical、BLAKE3、AEAD、密钥层级、StorageObjectId、FastCDC、manifest）。
+**2026-11-22 15:20 CST 实测**：`bash scripts/ci.sh` 输出 `CI OK`；JS/TS 共 **69 个用例全部通过**（含真实 FUSE 挂载、服务句柄/远程水合、续传、TLS）；typecheck 退出码 0；Web 构建成功（`dist/web/app.js` 约 191 KiB）；`scripts/browser-e2e.mjs` 输出 **`BROWSER_E2E_OK`**（配对、解锁、元数据同步、搜索、逐 chunk 校验下载、缓存全文、离线重载）；`tests/interoperability/recovery.test.ts` 覆盖"仅中继密文 + 恢复套件"重建；`tests/unit/projection.test.ts` 覆盖 Web 投影与 SQLite 视图一致；`tests/unit/listing-cache.test.ts` 覆盖 v8 缓存列。Rust：`cargo test --locked` → `6 passed`（canonical、BLAKE3、AEAD、密钥层级、StorageObjectId、FastCDC、manifest）。
 
-> 性能：`scripts/bench.ts` 存在，但**本文没有运行**；`docs/performance/bench-100k.json` 已由基准脚本生成，但 `docs/REPORT.md §5` 的 `PERF_TABLE` 仍是占位符。在表格回填之前，不要引用任何 100k/吞吐/延迟数字。
+> 性能（100k 元数据，本机 4 vCPU）：冷启动 **1791 ms**、路径 84.1 ms、全文 97.4 ms、标签 35 ms、中文 73.2/93.3 ms、峰值 RSS **833 MiB**，全部在预算内；明细与限制见 [REPORT §5/§16](docs/REPORT.md) 与 `docs/performance/bench-100k.json`。
 
 ## 安全要点
 
@@ -218,9 +218,8 @@ cd core-rust && PATH=$HOME/.cargo/bin:$PATH cargo test --locked
 - **完整 Rust 核心未完成**：可运行闭环是 TypeScript 单源核心；`core-rust/` 只是格式层 parity crate（`cargo test` 6 项通过，但不含同步/CRDT/SQLite/CLI/原生壳）；见 [ADR-0001](docs/adr/0001-core-language.md)；
 - Windows / Android 端 **NOT_RUN**；Web 端已实现但**只读**（不能导入/写入/删除），且只在 headless Chromium 跑过；
 - 恢复套件可用，但**没有轮换/销毁/多份策略**；kit 含口令包裹的 MasterKey，弱口令 + kit 泄露 = 可离线破解并登记新设备；已撤销设备不会因恢复而自动恢复；
-- chunk 内断点续传未实现（chunk 级重传已实现）；中继支持 Range，但客户端未使用；
 - 不保留 mtime/权限/ACL/稀疏文件；符号链接不同步；硬链接按独立文件处理；
-- Web 搜索只匹配路径与标签（不做正文/备注全文），且 OPFS 中的信封缓存未在启动时重放；
+- Web 搜索覆盖路径、标签与**当前标签页已缓存**的正文；刷新后需重新下载才恢复正文索引；
 - 无 chunk 压缩（P0 明确禁用）；无向量检索/S3 适配器；Windows/Android 端未实现；
 - 中文等 CJK 文本使用 FTS5 `trigram` 分词：3 字及以上可任意子串匹配，1–2 字短查询走 `search_docs` 的受限 LIKE 回退（大库上较慢）；仍没有词典级分词，`sv reindex` 可重建索引；
 - 日志脱敏工具（`pathPseudonym`、`blindIndex`）已实现但尚未系统性接入 CLI/中继访问日志；
@@ -246,6 +245,23 @@ cd core-rust && PATH=$HOME/.cargo/bin:$PATH cargo test --locked
 | [BUGLOG.md](BUGLOG.md) | 开发期已修复问题的症状/根因/回归 |
 | [docs/KNOWN-LIMITATIONS.md](docs/KNOWN-LIMITATIONS.md) | 诚实的能力边界与未实现项 |
 
+## 上传到 GitHub
+
+本仓库默认分支为 `main`，已包含 `.gitignore`、`LICENSE`、GitHub Actions 与 SBOM。直接推送即可：
+
+```bash
+git remote add origin git@github.com:<your-account>/semanticvault.git
+git push -u origin main
+```
+
+如果使用 GitHub 网页上传，请使用打包好的源码树（不含 `node_modules`、`dist`、`apps/fuse-vfs/target`），或直接推送本仓库的 git bundle。
+
+## 开发、CI 与贡献
+
+- 依赖与工具链：Node.js 24+、Rust 1.89+（`rust-toolchain.toml`）；`npm ci` 后可用 `npm run test:all`。
+- 托管 CI：[`.github/workflows/ci.yml`](.github/workflows/ci.yml)（Ubuntu 24 + Node 24 + Rust 1.89）。FUSE 挂载用例在没有 `/dev/fuse`/`fusermount` 的机器上自动跳过。
+- 贡献指南见 [CONTRIBUTING.md](CONTRIBUTING.md)，安全问题见 [SECURITY.md](SECURITY.md)；未执行的能力边界见 [KNOWN-LIMITATIONS](docs/KNOWN-LIMITATIONS.md)。
+
 ## 许可证
 
-本仓库当前**没有** LICENSE 文件；`core-rust/Cargo.toml` 已移除许可证字段，不在缺少许可证文本时声明任何许可证。在版权方明确选择并加入许可证之前，默认保留所有权利，请勿假定为开源可再分发。
+MIT，见 [LICENSE](LICENSE)。`core-rust/Cargo.toml` 同步声明 `license = "MIT"`。

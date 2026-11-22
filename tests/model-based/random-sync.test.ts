@@ -278,7 +278,6 @@ test("model-based: three offline-capable devices converge without losing content
         replayProgress = report.appliedOps > 0 || report.fetchedOps > 0;
         replayRounds++;
       }
-      process.stderr.write(`DEBUG clusterDevices=${JSON.stringify(devices.map((d)=>({name:d.name, id:d.vault.deviceId})))} opDevices=${JSON.stringify(Object.entries(decrypted.reduce((acc, i) => { const id=i.envelope.device_id; acc[id]=(acc[id]??0)+1; return acc; }, {} as Record<string, number>)))}\n`);
       const problems2 = compareDeviceToModel({ name: "replay", vault: fresh, engine: replayEngine }, modelFinal);
       assert.deepEqual(problems2.slice(0, 10), [], "replay device diverged");
       assert.equal(fresh.repo.count("metadata_ops"), decrypted.length, "each operation applied exactly once");

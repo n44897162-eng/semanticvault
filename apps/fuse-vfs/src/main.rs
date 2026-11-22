@@ -350,7 +350,7 @@ impl Filesystem for VaultFs {
         }
         let truncate = flags & libc::O_TRUNC != 0;
         match self.open_write(&path, truncate) {
-            Ok(fh) => { eprintln!("OPEN {path:?} fh={fh}"); reply.opened(fh, 0) },
+            Ok(fh) => reply.opened(fh, 0),
             Err(error) => Self::reply_errno(|errno| reply.error(errno), error),
         }
     }
@@ -426,7 +426,6 @@ impl Filesystem for VaultFs {
         self.dir_cache.clear();
         match self.open_write(&path, true) {
             Ok(fh) => {
-                eprintln!("CREATE {path:?} fh={fh}");
                 let ino = self.ino_for(&path);
                 let attr = FileAttr {
                     ino,

@@ -54,9 +54,15 @@ test("listing cache: path and chunk stats stay correct across rename/sync/pin", 
   // A path conflict must still show a deterministic name for the loser.
   fs.writeFileSync(path.join(source, "second.bin"), "second");
   await a.importFile(path.join(source, "second.bin"), { path: "archive/file.bin", autoRename: true });
-  const paths = a.listEntries().map((entry) => entry.path ?? "").sort();
+  const entries = a.listEntries();
+  const paths = entries.map((entry) => entry.path ?? "").sort();
   assert.equal(paths.length, 2);
-  assert.ok(paths.some((value) => value.includes("conflict")));
+  const loser = entries.find((entry) => entry.path?.includes("conflict"));
+  assert.ok(loser?.path, "loser keeps a deterministic conflict path");
+  assert.equal(a.entryByDisplayPath(loser.path!)?.fileId, loser.fileId, "conflict names resolve for the VFS layer");
+  const parent = path.dirname(loser.path!);
+  const names = a.listNames(parent === "." ? "" : parent);
+  assert.ok(names.some((entry) => entry.name === path.basename(loser.path!)), "conflict name appears in its directory listing");
   await a.lock();
   await b.lock();
 });

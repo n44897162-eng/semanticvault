@@ -153,7 +153,7 @@ BROWSER_E2E_OK
 ## 8. 复现步骤
 
 ```bash
-cd /root/dsh/semanticvault
+cd <repo>
 npm install                      # 已锁定版本；离线环境使用本地缓存
 bash scripts/ci.sh               # 类型检查 + 全部测试 + 向量 + SBOM + Web 构建
 node scripts/browser-e2e.mjs     # 真实浏览器端到端（需 google-chrome）

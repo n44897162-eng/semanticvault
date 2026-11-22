@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.89"
+      - name: Install FUSE user tooling (optional mount tests)
+        run: sudo apt-get update && sudo apt-get install -y fuse3 || true
+      - run: npm ci
+      - name: Full CI (typecheck, JS/TS suites, vectors, SBOM, Rust, web build)
+        run: bash scripts/ci.sh

@@ -1093,6 +1093,18 @@ export class Vault {
     return registration.fileId;
   }
 
+  /** Looks up a visible path, including read-only conflict names. */
+  entryByDisplayPath(targetPath: string): FileEntry | null {
+    this.assertUnlocked();
+    const normalized = normalizeVaultPath(targetPath);
+    const row = this.repository.db.get<{ file_id: string }>(
+      "SELECT file_id FROM files WHERE display_path = ? AND deleted_hlc IS NULL LIMIT 1",
+      normalized,
+    );
+    if (!row) return null;
+    return this.entriesForFileIds([row.file_id], false)[0] ?? null;
+  }
+
   resolveFileId(fileIdOrPath: string): string {
     const file = this.repository.getFile(fileIdOrPath);
     if (file) return fileIdOrPath;

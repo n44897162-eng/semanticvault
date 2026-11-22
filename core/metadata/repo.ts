@@ -107,13 +107,33 @@ export class Repo {
     return winner?.fileId ?? null;
   }
 
-  /** A file's visible path is its winning registration with the highest HLC. */
+  /** A file's visible path is its winning registration, or a conflict name. */
   refreshFileDisplayPath(fileId: string): void {
     const row = this.db.get<{ path: string; path_key: string }>(
       "SELECT path, path_key FROM path_winners WHERE file_id = ? ORDER BY hlc DESC, path_key DESC LIMIT 1",
       fileId,
     );
-    this.db.run("UPDATE files SET display_path = ?, display_path_key = ? WHERE file_id = ?", row?.path ?? null, row?.path_key ?? null, fileId);
+    if (row) {
+      this.db.run("UPDATE files SET display_path = ?, display_path_key = ? WHERE file_id = ?", row.path, row.path_key, fileId);
+      return;
+    }
+    // Path-conflict loser: keep it visible under the same deterministic conflict
+    // name used by the CLI/conflict centre, so VFS/Web listings do not hide data.
+    const mine = this.pathsOfFile(fileId);
+    let conflict: string | null = null;
+    for (const entry of mine) {
+      const winner = this.activeRegistrations(entry.pathKey)[0];
+      if (winner && winner.fileId !== fileId) {
+        conflict = conflictPath(entry.path, entry.deviceId);
+        break;
+      }
+    }
+    this.db.run(
+      "UPDATE files SET display_path = ?, display_path_key = ? WHERE file_id = ?",
+      conflict,
+      conflict === null ? null : pathKey(conflict),
+      fileId,
+    );
   }
 
   /** Sets cached chunk counts directly when the caller already knows them. */
@@ -470,15 +490,7 @@ export class Repo {
     if (deviceId === this.localDeviceId) this.refreshStatsForChunk(chunkId);
   }
 
-  pinnedFileIds(): string[] {
-    return this.db
-      .all<{ file_id: string }>(
-        `SELECT DISTINCT vc.version_id AS file_id FROM version_chunks vc
-         JOIN chunk_locations l ON l.chunk_id = vc.chunk_id
-         WHERE l.pinned = 1`,
-      )
-      .map((row) => row.file_id);
-  }
+
 
   setPinned(chunkId: string, deviceId: string, pinned: boolean): void {
     this.db.run("UPDATE chunk_locations SET pinned = ? WHERE chunk_id = ? AND device_id = ?", pinned ? 1 : 0, chunkId, deviceId);

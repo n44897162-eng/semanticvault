@@ -344,6 +344,9 @@ export class VaultService {
   private async openWrite(target: string, truncate: boolean): Promise<{ handle: string; size: number; created: boolean }> {
     if (target === "") throw new SvError("UNSUPPORTED_OPERATION", "cannot write the root");
     const existing = this.vault.entryByPath(target);
+    if (!existing && this.vault.entryByDisplayPath(target)) {
+      throw new SvError("UNSUPPORTED_OPERATION", "conflict view is read-only; resolve it first", { details: { fs_errno: "EACCES" } });
+    }
     if (this.pathIsDirectory(target)) {
       throw new SvError("UNSUPPORTED_OPERATION", "path is a directory", { details: { fs_errno: "EISDIR" } });
     }
@@ -431,7 +434,7 @@ export class VaultService {
         return buffer.subarray(0, bytesRead);
       }
     }
-    const entry = this.vault.entryByPath(target);
+    const entry = this.vault.entryByPath(target) ?? this.vault.entryByDisplayPath(target);
     if (!entry) throw new SvError("NOT_FOUND", "no such file", { details: { fs_errno: "ENOENT" } });
     return this.readVersionRange(entry.versionId, offset, size);
   }

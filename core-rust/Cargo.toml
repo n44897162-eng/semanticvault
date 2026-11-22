@@ -2,7 +2,8 @@
 name = "semanticvault-core"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.83"
+rust-version = "1.89"
+license = "MIT"
 description = "SemanticVault protocol core: canonical JSON, BLAKE3, XChaCha20-Poly1305, FastCDC, manifests (reference implementation)"
 
 [dependencies]

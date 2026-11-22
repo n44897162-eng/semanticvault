@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "SemanticVault - local-first, content-addressed personal semantic data hub (P0 core)",
+  "description": "Local-first, encrypted, content-addressed personal semantic data hub (P0 reference implementation)",
   "engines": {
     "node": ">=24.0.0"
   },
@@ -35,5 +35,16 @@
     "@types/node": "^24.0.0",
     "esbuild": "^0.28.2",
     "typescript": "^5.9.0"
-  }
+  },
+  "license": "MIT",
+  "keywords": [
+    "local-first",
+    "content-addressed",
+    "encryption",
+    "crdt",
+    "sqlite",
+    "fuse",
+    "blake3",
+    "semantic"
+  ]
 }
