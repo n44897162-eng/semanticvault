@@ -13,7 +13,26 @@ export function makeTmpDir(prefix = "sv-test-"): string {
 }
 
 export function cleanupTmpDirs(): void {
-  for (const dir of created) fs.rmSync(dir, { recursive: true, force: true });
+  for (const dir of created) {
+    // Best effort: on Windows a handle held by the test process (or by an
+    // indexer/antivirus scanning the fresh directory) can still be open when the
+    // `exit` handler runs, and rmSync then throws EPERM. Cleanup must never turn
+    // a passing run into a non-zero exit status; a leftover temp dir is not worth
+    // failing over.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+        break;
+      } catch (err) {
+        if (attempt === 2) {
+          process.emitWarning(
+            `could not remove temp dir ${dir}: ${(err as Error).message}`,
+            "SemanticVaultTestkitWarning",
+          );
+        }
+      }
+    }
+  }
   created.clear();
 }
 
