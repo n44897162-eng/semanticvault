@@ -13,7 +13,23 @@ const TEST_CHUNKER = { algorithm: "fastcdc" as const, min: 1024, avg: 4096, max:
 const BINARY = path.resolve("apps/fuse-vfs/target/release/semanticvault-fuse");
 const LAUNCHER = path.resolve("apps/fuse-vfs/mount.ts");
 
-const available = process.platform === "linux" && fs.existsSync("/dev/fuse") && fs.existsSync(BINARY) && fs.existsSync("/usr/bin/fusermount");
+/* The launcher mounts with allow_other, which fusermount3 refuses unless
+   /etc/fuse.conf grants it. Check that prerequisite too, otherwise the test
+   fails with an environment error that looks like a product defect. */
+function userAllowOther(): boolean {
+  try {
+    return fs.readFileSync("/etc/fuse.conf", "utf8").split("\n").some((line) => line.trim() === "user_allow_other");
+  } catch {
+    return false;
+  }
+}
+
+const available =
+  process.platform === "linux" &&
+  fs.existsSync("/dev/fuse") &&
+  fs.existsSync(BINARY) &&
+  fs.existsSync("/usr/bin/fusermount") &&
+  userAllowOther();
 
 async function waitFor<T>(fn: () => T | null | undefined | false, timeoutMs = 4000, label = "condition"): Promise<T> {
   const deadline = Date.now() + timeoutMs;
