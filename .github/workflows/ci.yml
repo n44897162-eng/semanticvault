@@ -22,7 +22,17 @@ jobs:
         with:
           toolchain: "1.89"
       - name: Install FUSE user tooling (optional mount tests)
-        run: sudo apt-get update && sudo apt-get install -y fuse3 || true
+        run: |
+          sudo apt-get update && sudo apt-get install -y fuse3 || true
+          # The adapter mounts with allow_other, which fusermount3 rejects unless
+          # the user is granted that right. Without this the mount test fails
+          # with "option allow_other only allowed if 'user_allow_other' is set in
+          # /etc/fuse.conf" - an environment gap, not a product defect.
+          if [ -f /etc/fuse.conf ]; then
+            sudo grep -q '^user_allow_other' /etc/fuse.conf || echo 'user_allow_other' | sudo tee -a /etc/fuse.conf
+          fi
+          sudo modprobe fuse || true
+          ls -l /dev/fuse || true
       - run: npm ci
       - name: Full CI (typecheck, JS/TS suites, vectors, SBOM, Rust, web build)
         run: bash scripts/ci.sh

@@ -13,7 +13,23 @@ const TEST_CHUNKER = { algorithm: "fastcdc" as const, min: 1024, avg: 4096, max:
 const BINARY = path.resolve("apps/fuse-vfs/target/release/semanticvault-fuse");
 const LAUNCHER = path.resolve("apps/fuse-vfs/mount.ts");
 
-const available = process.platform === "linux" && fs.existsSync("/dev/fuse") && fs.existsSync(BINARY) && fs.existsSync("/usr/bin/fusermount");
+/* The launcher mounts with allow_other, which fusermount3 refuses unless
+   /etc/fuse.conf grants it. Check that prerequisite too, otherwise the test
+   fails with an environment error that looks like a product defect. */
+function userAllowOther(): boolean {
+  try {
+    return fs.readFileSync("/etc/fuse.conf", "utf8").split("\n").some((line) => line.trim() === "user_allow_other");
+  } catch {
+    return false;
+  }
+}
+
+const available =
+  process.platform === "linux" &&
+  fs.existsSync("/dev/fuse") &&
+  fs.existsSync(BINARY) &&
+  fs.existsSync("/usr/bin/fusermount") &&
+  userAllowOther();
 
 async function waitFor<T>(fn: () => T | null | undefined | false, timeoutMs = 4000, label = "condition"): Promise<T> {
   const deadline = Date.now() + timeoutMs;
@@ -36,18 +52,27 @@ function sh(command: string): string {
 
 async function waitMounted(child: ReturnType<typeof spawn>, dir: string): Promise<void> {
   await new Promise<void>((resolve, reject) => {
-    let buffer = "";
-    const timer = setTimeout(() => reject(new Error(`mount timeout; log: ${buffer.slice(-800)}`)), 30_000);
-    child.stdout?.on("data", (chunk: Buffer) => {
-      buffer += chunk.toString();
-      if (buffer.includes(`MOUNTED ${dir}`)) {
+    /* The launcher announces readiness on stdout but writes every diagnosis
+       (service died, mount did not appear, bad arguments) to stderr. Collecting
+       only stdout made a real failure read "launcher exited early (0); log:" with
+       nothing after the colon, which is a 20-minute CI round trip to diagnose.
+       Merge both streams into the log, and let stderr explain a non-zero exit. */
+    let log = "";
+    let stderr = "";
+    const detail = () => (stderr.trim() ? `${log.slice(-800)}\n--- stderr ---\n${stderr.slice(-800)}` : log.slice(-800));
+    const timer = setTimeout(() => reject(new Error(`mount timeout; log: ${detail()}`)), 30_000);
+    const onOut = (chunk: Buffer) => {
+      log += chunk.toString();
+      if (log.includes(`MOUNTED ${dir}`)) {
         clearTimeout(timer);
         resolve();
       }
-    });
+    };
+    child.stdout?.on("data", onOut);
+    child.stderr?.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
     child.once("exit", (code) => {
       clearTimeout(timer);
-      reject(new Error(`launcher exited early (${code}); log: ${buffer.slice(-800)}`));
+      reject(new Error(`launcher exited early (${code}); log: ${detail()}`));
     });
   });
 }

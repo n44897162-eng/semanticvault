@@ -18,12 +18,18 @@ export async function atomicWriteFile(target: string, contents: string | Uint8Ar
     await handle.close();
     handle = null;
     await fs.rename(temp, target);
+    // Directory fsync is best effort: Windows rejects fsync on directories with
+    // EPERM.  The handle is closed in `finally`, otherwise a rejected fsync
+    // leaks the descriptor until garbage collection (DEP0137 / "Closing file
+    // descriptor N on garbage collection").
+    let dirHandle: import("node:fs/promises").FileHandle | null = null;
     try {
-      const dirHandle = await fs.open(dir, "r");
+      dirHandle = await fs.open(dir, "r");
       await dirHandle.sync();
-      await dirHandle.close();
     } catch {
-      /* directory fsync is best effort */
+      /* best effort on filesystems that reject directory fsync */
+    } finally {
+      await dirHandle?.close().catch(() => undefined);
     }
   } catch (error) {
     if (handle) await handle.close().catch(() => undefined);

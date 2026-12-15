@@ -12,6 +12,7 @@ import { HttpRelayClient } from "../../core/sync-engine/relay-client.ts";
 import { SyncEngine } from "../../core/sync-engine/engine.ts";
 import { SvError, isSvError } from "../../packages/protocol/errors.ts";
 import { base64UrlDecode, base64UrlEncode, bytesToHex, hexToBytes } from "../../packages/protocol/ids.ts";
+import { formatBytes } from "../../packages/protocol/format.ts";
 import { generateDeviceKeypair } from "../../core/crypto/device.ts";
 import { createEnrollment } from "../../core/sync-engine/enroll.ts";
 import { recoveryProof } from "../../core/crypto/recovery.ts";
@@ -115,18 +116,6 @@ async function withVault<T>(args: ParsedArgs, fn: (vault: Vault) => Promise<T>):
   } finally {
     await vault.lock();
   }
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  const units = ["KiB", "MiB", "GiB", "TiB"];
-  let value = bytes / 1024;
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit++;
-  }
-  return `${value.toFixed(1)} ${units[unit]}`;
 }
 
 function statusLabel(status: string): string {

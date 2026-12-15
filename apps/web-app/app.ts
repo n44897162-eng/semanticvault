@@ -7,6 +7,7 @@
 //   * multi-tab writes to OPFS are serialized with Web Locks.
 
 import { bytesToHex, hexToBytes } from "../../packages/protocol/ids.ts";
+import { formatBytes } from "../../packages/protocol/format.ts";
 import { isSvError, SvError } from "../../packages/protocol/errors.ts";
 import { deriveVaultKeys, type VaultKeys } from "../../core/crypto/keys.ts";
 import { decryptObject } from "../../core/crypto/aead.ts";
@@ -63,18 +64,6 @@ function notice(text: string, kind: "info" | "error" = "info"): void {
   element.hidden = text.length === 0;
   element.textContent = text;
   element.className = `notice${kind === "error" ? " error" : ""}`;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  const units = ["KiB", "MiB", "GiB", "TiB"];
-  let value = bytes / 1024;
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit++;
-  }
-  return `${value.toFixed(1)} ${units[unit]}`;
 }
 
 function statusLabels(entry: ProjectedEntry): string {
@@ -507,7 +496,10 @@ function wire(): void {
     notice("当前浏览器不支持 OPFS：离线缓存已停用，本次浏览为在线只读。", "error");
   }
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("./sw.js").catch(() => undefined);
+    // updateViaCache: "none" — the sw.js response itself must be revalidated,
+    // otherwise the browser keeps serving the old worker (and its old caches)
+    // for up to 24h after a deploy.
+    navigator.serviceWorker.register("./sw.js", { updateViaCache: "none" }).catch(() => undefined);
   }
   // Multi-tab coordination: another tab refreshing shows a hint instead of
   // silently diverging views.

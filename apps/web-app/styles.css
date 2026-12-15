@@ -13,14 +13,16 @@ body {
 }
 .topbar {
   display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  flex-wrap: wrap; min-width: 0;
   padding: 14px 22px; border-bottom: 1px solid var(--line); background: var(--card);
   position: sticky; top: 0; z-index: 5;
 }
-.brand { font-weight: 650; letter-spacing: 0.2px; display: flex; align-items: center; gap: 8px; }
+.brand { font-weight: 650; letter-spacing: 0.2px; display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
 .logo { color: var(--accent); font-size: 20px; }
 .pill { font-size: 11px; font-weight: 600; border: 1px solid var(--line); border-radius: 999px; padding: 2px 8px; color: var(--muted); }
-.status { font-size: 13px; color: var(--muted); max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-main { max-width: 1180px; margin: 0 auto; padding: 22px; display: grid; gap: 18px; }
+/* min-width:0 让状态文字真能缩到 ellipsis，而不是把顶栏撑宽 */
+.status { font-size: 13px; color: var(--muted); max-width: 55%; min-width: 0; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+main { max-width: 1180px; min-width: 0; margin: 0 auto; padding: 22px; display: grid; gap: 18px; }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 18px 20px; }
 h2 { margin: 0 0 10px; font-size: 18px; }
 h3 { margin: 16px 0 8px; font-size: 14px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
@@ -29,7 +31,7 @@ p { margin: 8px 0; }
 .small { font-size: 12px; }
 code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; background: color-mix(in srgb, var(--line) 45%, transparent); padding: 1px 5px; border-radius: 5px; }
 .grid { display: grid; gap: 14px; }
-.grid.two { grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+.grid.two { grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); }
 label { display: grid; gap: 6px; font-size: 13px; color: var(--muted); }
 textarea, input[type="search"], input[type="url"] {
   width: 100%; border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px;
@@ -44,7 +46,7 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
 button:disabled { opacity: 0.45; cursor: not-allowed; }
 .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
 .row.spread { justify-content: space-between; }
-.row.spread input[type="search"] { min-width: 280px; }
+.row.spread input[type="search"] { min-width: min(280px, 100%); flex: 1 1 220px; }
 .inline { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
 .code { font-family: ui-monospace, Menlo, monospace; font-size: 18px; letter-spacing: 4px; font-weight: 700; color: var(--accent); }
 .notice { margin-top: 12px; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); background: color-mix(in srgb, var(--warn) 12%, transparent); }
@@ -62,3 +64,13 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .detail dl { display: grid; grid-template-columns: 90px 1fr; gap: 4px 10px; margin: 0; }
 .detail dt { color: var(--muted); }
 .detail dd { margin: 0; }
+@media (max-width: 420px) {
+  .topbar { padding: 12px 14px; gap: 8px; }
+  main { padding: 14px; gap: 14px; }
+  .card { padding: 16px 14px; }
+  .detail dl { grid-template-columns: 1fr; gap: 2px; }
+  .detail dt { margin-top: 6px; }
+  .grid.two > label, .grid.two > div { min-width: 0; }
+  textarea, input[type="search"], input[type="url"] { min-width: 0; }
+  code, .code { overflow-wrap: anywhere; }
+}
