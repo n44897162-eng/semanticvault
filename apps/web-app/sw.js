@@ -1,6 +1,9 @@
 // Service worker: caches only the application shell.  API responses, decrypted
 // metadata and content never enter Cache Storage.
-const SHELL_CACHE = "sv-shell-v1";
+// Bump SHELL_CACHE whenever app.js / styles.css / index.html change: a new
+// worker installs, its activate handler drops the previous shell, so an
+// upgraded deployment never mixes a fresh index.html with a stale app.js.
+const SHELL_CACHE = "sv-shell-v2";
 const SHELL = ["./", "./index.html", "./app.js", "./styles.css"];
 
 self.addEventListener("install", (event) => {
