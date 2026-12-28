@@ -22,7 +22,12 @@ jobs:
         with:
           toolchain: "1.89"
       - name: Install FUSE user tooling (optional mount tests)
-        run: sudo apt-get update && sudo apt-get install -y fuse3 || true
+        run: |
+          sudo apt-get update && sudo apt-get install -y fuse3 || true
+          if [ -f /etc/fuse.conf ]; then
+            sudo sed -i 's/^# *user_allow_other/user_allow_other/' /etc/fuse.conf || true
+            grep -qxF 'user_allow_other' /etc/fuse.conf || echo 'user_allow_other' | sudo tee -a /etc/fuse.conf >/dev/null || true
+          fi
       - run: npm ci
       - name: Full CI (typecheck, JS/TS suites, vectors, SBOM, Rust, web build)
         run: bash scripts/ci.sh
