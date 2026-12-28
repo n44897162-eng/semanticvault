@@ -13,7 +13,7 @@ import * as path from "node:path";
 import { SvError } from "../protocol/ids-shim.ts";
 import { bytesToHex, hexToBytes, isStorageObjectId } from "../../packages/protocol/ids.ts";
 import { kmac } from "./ids.ts";
-import { chunkAad, decryptObject, encryptObject } from "../crypto/aead.ts";
+import { chunkAad, decryptObject, encryptObject, MAX_OBJECT_BYTES } from "../crypto/aead.ts";
 import { blake3Bytes } from "../crypto/hash.ts";
 import { crashPoint, maybeFailWrite } from "../testing/faults.ts";
 
@@ -163,6 +163,11 @@ export class ObjectStore {
     const expected = this.storageObjectIdForChunk(chunkId);
     if (expected !== storageObjectId) {
       throw new SvError("HASH_MISMATCH", "storage object id does not match the chunk id for this vault");
+    }
+    if (sealedBytes.length > MAX_OBJECT_BYTES) {
+      throw new SvError("UNSUPPORTED_OPERATION", "object exceeds the maximum accepted size", {
+        details: { length: sealedBytes.length, max: MAX_OBJECT_BYTES },
+      });
     }
     this.verifyObject(storageObjectId, chunkId, sealedBytes);
     this.verified.add(storageObjectId);

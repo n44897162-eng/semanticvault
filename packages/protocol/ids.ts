@@ -84,7 +84,9 @@ export function formatOpId(deviceId: string, seq: number): string {
 export function parseOpId(value: string): { deviceId: string; seq: number } {
   const m = OP_RE.exec(value);
   if (!m) throw new Error("invalid operation id");
-  return { deviceId: m[1]!, seq: Number(m[2]) };
+  const seq = Number(m[2]);
+  if (!Number.isSafeInteger(seq) || String(seq) !== m[2]) throw new Error("invalid operation id");
+  return { deviceId: m[1]!, seq };
 }
 
 /** Deterministic, stable device identifier derived from the Ed25519 public key. */

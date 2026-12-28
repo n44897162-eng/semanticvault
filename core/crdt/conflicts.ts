@@ -61,19 +61,28 @@ export function detectPathConflict(repo: Repo, pathKey: string, detectedHlc: str
 }
 
 /** Concurrent note edits: latest is shown, both are kept in history. */
-export function detectNoteConflict(repo: Repo, fileId: string, detectedHlc: string, incomingOpId: string): void {
+export function detectNoteConflict(
+  repo: Repo,
+  fileId: string,
+  detectedHlc: string,
+  incomingOpId: string,
+  currentOpId: string | null = null,
+): void {
   const history = repo.noteHistory(fileId);
   const distinct = history.filter((row) => row.op_id !== incomingOpId);
-  if (distinct.length < 2) return;
-  const [latest, previous] = distinct;
-  if (!latest || !previous) return;
+  if (distinct.length < 1) return;
+  const latest = distinct[0]!;
+  const other = currentOpId !== null && currentOpId !== incomingOpId ? currentOpId : latest.op_id;
+  const pair = [other, incomingOpId].sort();
+  const versionA = pair[0]!;
+  const versionB = pair[1]!;
   repo.upsertConflict({
-    id: conflictId("note", [fileId, latest.op_id, previous.op_id]),
+    id: conflictId("note", [fileId, versionA, versionB]),
     kind: "note",
     fileId,
     summary: "备注被多台设备并发编辑，两个版本都保留",
-    versionA: latest.op_id,
-    versionB: previous.op_id,
+    versionA,
+    versionB,
     detectedHlc,
   });
 }

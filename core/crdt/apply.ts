@@ -5,7 +5,8 @@
 import { SvError } from "../protocol/ids-shim.ts";
 import { buildManifest, type ChunkRef } from "../model/manifest.ts";
 import { encodeHlc, type Hlc } from "../model/hlc.ts";
-import { base64UrlDecode, bytesToHex } from "../protocol/ids-shim.ts";
+import { base64UrlDecode, bytesToHex, deviceIdFromPublicKey } from "../protocol/ids-shim.ts";
+import { blake3Bytes } from "../crypto/hash.ts";
 import type { Repo, OpRow } from "../metadata/repo.ts";
 import { autoClosePathConflicts, autoCloseSupersededConflicts, detectContentConflict, detectDeleteModify, detectNoteConflict, detectPathConflict } from "./conflicts.ts";
 import type { VaultOp } from "./ops.ts";
@@ -119,8 +120,17 @@ export function applyOperation(ctx: ApplyContext, input: ApplyInput): ApplyResul
         });
       }
       for (const parent of op.parent_ids) {
-        if (!repo.versionExists(parent) && parent !== op.version_id) {
+        if (parent === op.version_id) {
+          throw new SvError("CORRUPT_METADATA", "a version cannot be its own parent", { details: { version_id: op.version_id } });
+        }
+        const parentVersion = repo.getVersion(parent);
+        if (!parentVersion) {
           throw new SvError("DEPENDENCY_MISSING", `version parent ${parent} is missing`, { details: { version_id: op.version_id } });
+        }
+        if (parentVersion.file_id !== op.file_id) {
+          throw new SvError("CORRUPT_METADATA", "parent version belongs to another file", {
+            details: { version_id: op.version_id, parent_id: parent },
+          });
         }
       }
       const manifest = manifestFor(op, deviceId);
@@ -279,12 +289,12 @@ export function applyOperation(ctx: ApplyContext, input: ApplyInput): ApplyResul
     case "note.set": {
       requireFile(repo, op.file_id);
       const current = repo.getNote(op.file_id);
-      if (current && current.op_id !== op.prev) {
-        repo.setNote({ opId, fileId: op.file_id, text: op.text, hlc: hlcText, deviceId });
-        detectNoteConflict(repo, op.file_id, hlcText, opId);
+      const concurrent = current !== undefined && current.op_id !== op.prev;
+      repo.setNote({ opId, fileId: op.file_id, text: op.text, hlc: hlcText, deviceId });
+      if (concurrent && current) {
+        detectNoteConflict(repo, op.file_id, hlcText, opId, current.op_id);
         effects.push("note.conflict-kept-both");
       } else {
-        repo.setNote({ opId, fileId: op.file_id, text: op.text, hlc: hlcText, deviceId });
         effects.push("note.set");
       }
       break;
@@ -322,10 +332,23 @@ export function applyOperation(ctx: ApplyContext, input: ApplyInput): ApplyResul
       break;
     }
     case "device.add": {
-      if (!repo.getDevice(op.device_id)) {
+      let publicKey: Uint8Array;
+      try {
+        publicKey = base64UrlDecode(op.public_key);
+      } catch {
+        throw new SvError("CORRUPT_METADATA", "device public key encoding is invalid");
+      }
+      if (publicKey.length !== 32) {
+        throw new SvError("CORRUPT_METADATA", "device public key must be 32 bytes");
+      }
+      if (deviceIdFromPublicKey(publicKey, blake3Bytes) !== op.device_id) {
+        throw new SvError("CORRUPT_METADATA", "device id does not match its public key");
+      }
+      const existing = repo.getDevice(op.device_id);
+      if (!existing) {
         repo.upsertDevice({
           device_id: op.device_id,
-          public_key: bytesToHex(base64UrlDecode(op.public_key)),
+          public_key: bytesToHex(publicKey),
           name: op.name,
           added_at: ctx.now,
           added_by: deviceId,
@@ -333,6 +356,9 @@ export function applyOperation(ctx: ApplyContext, input: ApplyInput): ApplyResul
         });
         effects.push("device.added");
       } else {
+        if (existing.public_key !== bytesToHex(publicKey)) {
+          throw new SvError("PERMISSION_DENIED", "device already exists with a different public key");
+        }
         effects.push("device.already-known");
       }
       break;

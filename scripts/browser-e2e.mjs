@@ -136,7 +136,10 @@ async function main() {
     log("in-page health", String(health));
     const apiProbe = await cdp.evaluate(`fetch('/v1/diagnostics').then((r) => r.status).catch((e) => 'ERR ' + e.message)`);
     log("in-page diagnostics", String(apiProbe));
-    const invite = createPairingInvite(alice.keys.masterKey, alice.vaultId);
+    const invite = createPairingInvite(alice.keys.masterKey, alice.vaultId, {
+      device_id: alice.deviceId,
+      public_key: Buffer.from(alice.device.publicKey).toString("base64url"),
+    });
     const inviteJson = JSON.stringify(invite.invite);
     const generated = JSON.parse(await cdp.evaluate(`SV.generateRequest(${JSON.stringify(inviteJson)}).then((r) => JSON.stringify(r))`));
     log("paired request", `code=${generated.code}`);

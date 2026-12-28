@@ -5,12 +5,12 @@
 // Consistency with the SQL engine is enforced by tests/unit/projection.test.ts,
 // which compares this projection against a real vault after random operations.
 
-import { isDeviceId } from "../../packages/protocol/ids.ts";
-import { isSvError } from "../../packages/protocol/errors.ts";
+import { deviceIdFromPublicKey, isDeviceId } from "../../packages/protocol/ids.ts";
+import { isSvError, SvError } from "../../packages/protocol/errors.ts";
 import { decryptObject } from "../crypto/aead.ts";
 import { verify } from "../crypto/device.ts";
+import { blake3Bytes } from "../crypto/hash.ts";
 import { conflictPath, pathKey } from "../model/path.ts";
-import { compareHlc } from "../model/hlc.ts";
 import { openEnvelope, type OpEnvelope, type VaultOp } from "./ops.ts";
 import { conflictId } from "./conflicts.ts";
 
@@ -69,11 +69,16 @@ export interface ProjectionStats {
 export class Projection {
   private readonly vaultId: string;
   private readonly keys = new Map<string, Uint8Array>();
+  private readonly revoked = new Set<string>();
   private readonly files = new Map<string, ProjectedFile>();
+  private readonly versionFiles = new Map<string, string>();
   private readonly appliedOps = new Set<string>();
   private readonly lastSeq = new Map<string, number>();
+  private readonly rejectedSeqs = new Map<string, Set<number>>();
   private readonly pending: OpEnvelope[] = [];
   private readonly conflicts = new Map<string, { kind: string; fileId: string; a: string; b: string }>();
+  private readonly noteConflicts = new Map<string, { id: string; kind: string; fileId: string; a: string; b: string }>();
+  private readonly rejected = new Map<string, { opId: string; code: string; message: string }>();
   private readonly opKey: Uint8Array;
   readonly ready: boolean;
 
@@ -89,6 +94,14 @@ export class Projection {
     return this.pending.length;
   }
 
+  get rejectedCount(): number {
+    return this.rejected.size;
+  }
+
+  rejectedList(): { opId: string; code: string; message: string }[] {
+    return [...this.rejected.values()];
+  }
+
   stats(): ProjectionStats {
     return { ops: this.appliedOps.size, deferred: this.pending.length, files: this.files.size, devices: this.keys.size };
   }
@@ -100,7 +113,16 @@ export class Projection {
       progressed = false;
       for (let i = 0; i < this.pending.length; i++) {
         const envelope = this.pending[i]!;
-        if (this.tryApply(envelope)) {
+        let applied = false;
+        try {
+          applied = this.tryApply(envelope);
+        } catch (error) {
+          this.reject(envelope, error);
+          this.pending.splice(i, 1);
+          progressed = true;
+          break;
+        }
+        if (applied) {
           this.pending.splice(i, 1);
           progressed = true;
           break;
@@ -109,14 +131,34 @@ export class Projection {
     }
   }
 
-  applyEnvelope(envelope: OpEnvelope): "applied" | "deferred" | "duplicate" {
-    if (this.appliedOps.has(envelope.op_id)) return "duplicate";
-    if (this.tryApply(envelope)) {
+  applyEnvelope(envelope: OpEnvelope): "applied" | "deferred" | "duplicate" | "rejected" {
+    try {
+      if (this.appliedOps.has(envelope.op_id)) return "duplicate";
+      if (this.tryApply(envelope)) {
+        this.drain();
+        return "applied";
+      }
+      this.pending.push(envelope);
+      return "deferred";
+    } catch (error) {
+      this.reject(envelope, error);
       this.drain();
-      return "applied";
+      return "rejected";
     }
-    this.pending.push(envelope);
-    return "deferred";
+  }
+
+  private reject(envelope: OpEnvelope, error: unknown): void {
+    const sv = isSvError(error) ? error : new SvError("CORRUPT_METADATA", error instanceof Error ? error.message : String(error));
+    const opId = typeof envelope?.op_id === "string" && envelope.op_id.length > 0 ? envelope.op_id : `unknown:${this.rejected.size}`;
+    this.rejected.set(opId, { opId, code: sv.code, message: sv.message });
+    if (typeof envelope?.device_id === "string" && typeof envelope?.seq === "number" && Number.isSafeInteger(envelope.seq) && envelope.seq > 0) {
+      let set = this.rejectedSeqs.get(envelope.device_id);
+      if (!set) {
+        set = new Set();
+        this.rejectedSeqs.set(envelope.device_id, set);
+      }
+      set.add(envelope.seq);
+    }
   }
 
   private file(fileId: string): ProjectedFile {
@@ -140,8 +182,21 @@ export class Projection {
 
   private tryApply(envelope: OpEnvelope): boolean {
     if (this.appliedOps.has(envelope.op_id)) return true;
-    const expected = (this.lastSeq.get(envelope.device_id) ?? 0) + 1;
-    if (envelope.seq > expected) return false;
+    if (this.revoked.has(envelope.device_id)) {
+      throw new SvError("DEVICE_REVOKED", `device ${envelope.device_id} has been revoked`);
+    }
+    const lastSeq = this.lastSeq.get(envelope.device_id) ?? 0;
+    if (envelope.seq > lastSeq + 1) {
+      const rejected = this.rejectedSeqs.get(envelope.device_id);
+      let missing = false;
+      for (let seq = lastSeq + 1; seq < envelope.seq; seq++) {
+        if (!rejected?.has(seq)) {
+          missing = true;
+          break;
+        }
+      }
+      if (missing) return false;
+    }
     let opened: { op: VaultOp; payload: unknown; hlc: import("../model/hlc.ts").Hlc };
     try {
       opened = openEnvelope(envelope, {
@@ -155,10 +210,21 @@ export class Projection {
       if (isSvError(error) && error.code === "DEPENDENCY_MISSING") return false;
       throw error;
     }
-    this.applyOp(opened.op, envelope, encodeHlcFromPayload(opened.hlc));
+    try {
+      this.applyOp(opened.op, envelope, encodeHlcFromPayload(opened.hlc));
+    } catch (error) {
+      if (isSvError(error) && error.code === "DEPENDENCY_MISSING") return false;
+      throw error;
+    }
     this.appliedOps.add(envelope.op_id);
-    this.lastSeq.set(envelope.device_id, envelope.seq);
+    this.lastSeq.set(envelope.device_id, Math.max(lastSeq, envelope.seq));
     return true;
+  }
+
+  private requireFile(fileId: string): ProjectedFile {
+    const file = this.files.get(fileId);
+    if (!file) throw new SvError("DEPENDENCY_MISSING", `operation depends on a file record that has not arrived yet`);
+    return file;
   }
 
   private applyOp(op: VaultOp, envelope: OpEnvelope, hlc: string): void {
@@ -169,7 +235,13 @@ export class Projection {
         return;
       }
       case "version.put": {
-        const file = this.file(op.file_id);
+        const file = this.requireFile(op.file_id);
+        for (const parent of op.parent_ids) {
+          if (parent === op.version_id) throw new SvError("CORRUPT_METADATA", "a version cannot be its own parent");
+          const owner = this.versionFiles.get(parent);
+          if (owner === undefined) throw new SvError("DEPENDENCY_MISSING", `version parent ${parent} is missing`);
+          if (owner !== op.file_id) throw new SvError("CORRUPT_METADATA", "parent version belongs to another file");
+        }
         file.versions.set(op.version_id, {
           versionId: op.version_id,
           fileId: op.file_id,
@@ -182,14 +254,16 @@ export class Projection {
           device: envelope.device_id,
           opId: envelope.op_id,
         });
+        this.versionFiles.set(op.version_id, op.file_id);
         return;
       }
       case "path.register": {
+        this.requireFile(op.file_id);
         this.register(op.file_id, op.path, hlc, envelope.op_id, envelope.device_id);
         return;
       }
       case "path.remove": {
-        const file = this.file(op.file_id);
+        const file = this.requireFile(op.file_id);
         const key = pathKey(op.path);
         const bucket = file.removes.get(key) ?? new Map<string, string>();
         bucket.set(op.file_id, hlc);
@@ -197,49 +271,88 @@ export class Projection {
         return;
       }
       case "file.delete": {
-        this.file(op.file_id).deleted = true;
+        this.requireFile(op.file_id).deleted = true;
         return;
       }
       case "file.restore": {
-        this.file(op.file_id).deleted = false;
+        this.requireFile(op.file_id).deleted = false;
         if (op.path !== undefined) this.register(op.file_id, op.path, hlc, `${envelope.op_id}#restore`, envelope.device_id);
         return;
       }
       case "version.select": {
-        this.file(op.file_id).selection = op.version_id;
+        const file = this.requireFile(op.file_id);
+        if (!file.versions.has(op.version_id)) {
+          const owner = this.versionFiles.get(op.version_id);
+          if (owner !== undefined && owner !== op.file_id) {
+            throw new SvError("CORRUPT_METADATA", "cannot select a version that belongs to another file");
+          }
+          throw new SvError("DEPENDENCY_MISSING", "selection refers to a version that has not arrived yet");
+        }
+        file.selection = op.version_id;
         return;
       }
       case "tag.add": {
-        const file = this.file(op.file_id);
+        const file = this.requireFile(op.file_id);
         const bucket = file.tagAdds.get(op.tag) ?? new Map<string, string>();
         bucket.set(envelope.op_id, hlc);
         file.tagAdds.set(op.tag, bucket);
         return;
       }
       case "tag.remove": {
-        const file = this.file(op.file_id);
+        const file = this.requireFile(op.file_id);
         const bucket = file.tagRemoves.get(op.tag) ?? new Set<string>();
         for (const observed of op.observed) bucket.add(observed);
         file.tagRemoves.set(op.tag, bucket);
         return;
       }
       case "note.set": {
-        this.file(op.file_id).note = { text: op.text, opId: envelope.op_id, hlc };
+        const file = this.requireFile(op.file_id);
+        const current = file.note;
+        if (current && op.prev !== current.opId) {
+          const pair = [current.opId, envelope.op_id].sort();
+          const a = pair[0]!;
+          const b = pair[1]!;
+          const id = conflictId("note", [op.file_id, a, b]);
+          this.noteConflicts.set(id, { id, kind: "note", fileId: op.file_id, a, b });
+        }
+        if (!current || hlc > current.hlc) {
+          file.note = { text: op.text, opId: envelope.op_id, hlc };
+        }
         return;
       }
       case "relation.add":
-      case "relation.remove":
+      case "relation.remove": {
+        this.requireFile(op.source_id);
+        this.requireFile(op.target_id);
         return;
+      }
       case "conflict.resolve": {
-        this.conflicts.delete(op.conflict_id);
-        if (op.rename) this.register(op.rename.file_id, op.rename.to_path, hlc, `${envelope.op_id}#rename`, envelope.device_id);
+        this.conflicts.set(op.conflict_id, { kind: "resolved", fileId: op.rename?.file_id ?? "", a: "", b: "" });
+        this.noteConflicts.delete(op.conflict_id);
+        if (op.rename) {
+          this.requireFile(op.rename.file_id);
+          this.register(op.rename.file_id, op.rename.to_path, hlc, `${envelope.op_id}#rename`, envelope.device_id);
+        }
         return;
       }
       case "device.add": {
-        if (isDeviceId(op.device_id)) this.keys.set(op.device_id, base64urlToBytes(op.public_key));
+        if (this.revoked.has(op.device_id)) return;
+        if (this.keys.has(op.device_id)) return;
+        if (!isDeviceId(op.device_id)) return;
+        const publicKey = base64urlToBytes(op.public_key);
+        if (publicKey.length === 32 && deviceIdFromPublicKey(publicKey, blake3Bytes) === op.device_id) {
+          this.keys.set(op.device_id, publicKey);
+        }
         return;
       }
-      case "device.revoke":
+      case "device.revoke": {
+        if (op.device_id === envelope.device_id) {
+          throw new SvError("PERMISSION_DENIED", "a device cannot revoke itself through an operation");
+        }
+        this.keys.delete(op.device_id);
+        this.revoked.add(op.device_id);
+        return;
+      }
       case "directory.create":
       case "directory.remove":
         return;
@@ -335,6 +448,11 @@ export class Projection {
 
   conflictsList(): { id: string; kind: string; fileId: string; a: string; b: string }[] {
     const out: { id: string; kind: string; fileId: string; a: string; b: string }[] = [];
+    for (const conflict of this.noteConflicts.values()) {
+      const file = this.files.get(conflict.fileId);
+      if (file?.deleted) continue;
+      out.push({ ...conflict });
+    }
     for (const [fileId, file] of this.files) {
       if (file.deleted) continue;
       const heads = this.heads(fileId).filter((id) => id !== file.selection);
@@ -374,6 +492,7 @@ export class Projection {
   hasConflict(fileId: string): boolean {
     const file = this.files.get(fileId);
     if (!file) return false;
+    for (const conflict of this.noteConflicts.values()) if (conflict.fileId === fileId) return true;
     const heads = this.heads(fileId).filter((id) => id !== file.selection);
     if (heads.length < 2) return false;
     for (let i = 0; i < heads.length; i++) {

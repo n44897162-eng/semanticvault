@@ -93,12 +93,30 @@ export class RelayServer {
     });
     this.webRoot = options.webRoot ? path.resolve(options.webRoot) : null;
     const handler = (req: http.IncomingMessage, res: http.ServerResponse): void => {
-      void this.handle(req, res);
+      void this.handle(req, res).catch((error: unknown) => {
+        try {
+          if (!res.headersSent) {
+            const sv = toSvError(error, "OUTCOME_UNKNOWN");
+            this.sendJson(res, STATUS_FOR[sv.code] ?? 500, { error: sv.toJSON() });
+          } else if (!res.writableEnded) {
+            res.end();
+          }
+        } catch {
+          res.destroy();
+        }
+      });
     };
     this.server = options.tls
       ? (https.createServer({ key: options.tls.key, cert: options.tls.cert }, handler) as unknown as http.Server)
       : http.createServer(handler);
     this.server.keepAliveTimeout = 30_000;
+    this.server.on("clientError", (error: NodeJS.ErrnoException, socket: import("node:stream").Duplex) => {
+      if (error.code === "ECONNRESET" || !socket.writable) {
+        socket.destroy();
+        return;
+      }
+      socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    });
   }
 
   get url(): string {
@@ -155,10 +173,17 @@ export class RelayServer {
 
   private async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const started = this.now();
-    const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
     const method = (req.method ?? "GET").toUpperCase();
     this.setCors(req, res);
     let routeLabel = "unmatched";
+    let url: URL;
+    try {
+      url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+    } catch {
+      const sv = new SvError("UNSUPPORTED_OPERATION", "malformed request URL");
+      this.sendJson(res, 400, { error: sv.toJSON() });
+      return;
+    }
     try {
       if (method === "OPTIONS") {
         res.writeHead(204).end();

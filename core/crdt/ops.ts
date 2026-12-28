@@ -5,12 +5,12 @@
 
 import { canonicalBytes, canonicalJson } from "../../packages/protocol/canonical.ts";
 import {
-  SvError, base64UrlDecode, base64UrlEncode, bytesToHex, formatOpId, hexToBytes,
+  SvError, base64UrlDecode, base64UrlEncode, bytesToHex, deviceIdFromPublicKey, formatOpId, hexToBytes,
   isChunkId, isDeviceId, isFileId, isVersionId, isVaultId, parseOpId,
 } from "../protocol/ids-shim.ts";
 import { blake3Bytes } from "../crypto/hash.ts";
 import { opAad } from "../crypto/aead.ts";
-import type { ChunkerParams } from "../model/manifest.ts";
+import { MIME_RE, type ChunkerParams } from "../model/manifest.ts";
 import { decodeHlc, encodeHlc, type Hlc } from "../model/hlc.ts";
 import { formatPathForOp } from "./op-util.ts";
 
@@ -84,6 +84,12 @@ function requireFileId(value: unknown, name = "file_id"): string {
   return value;
 }
 
+function requireContentType(value: unknown): string {
+  const contentType = requireString(value, "content_type", 255);
+  if (!MIME_RE.test(contentType)) bad("bad content type");
+  return contentType;
+}
+
 function requireTag(value: unknown): string {
   const tag = requireString(value, "tag", MAX_TAG_LENGTH);
   if (/[\u0000-\u001f\u007f]/u.test(tag)) bad("tag contains control characters");
@@ -136,8 +142,7 @@ export function validateOpData(kind: string, data: unknown): VaultOp {
   switch (kind as VaultOpKind) {
     case "file.create": {
       closed(["file_id", "path", "content_type"]);
-      const contentType = requireString(d.content_type, "content_type", 255);
-      if (!/^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/iu.test(contentType)) bad("bad content type");
+      const contentType = requireContentType(d.content_type);
       return { kind: opKind as "file.create", file_id: requireFileId(d.file_id), path: formatPathForOp(d.path), content_type: contentType };
     }
     case "version.put": {
@@ -150,7 +155,7 @@ export function validateOpData(kind: string, data: unknown): VaultOp {
       if (typeof d.size !== "number" || !Number.isSafeInteger(d.size) || d.size < 0) bad("bad size");
       if (typeof d.content_blake3 !== "string" || !/^[0-9a-f]{64}$/u.test(d.content_blake3)) bad("bad content hash");
       const chunker = requireChunker(d.chunker);
-      const contentType = requireString(d.content_type, "content_type", 255);
+      const contentType = requireContentType(d.content_type);
       const chunks = requireChunks(d.chunks, d.size, chunker);
       return {
         kind: "version.put",
@@ -244,7 +249,14 @@ export function validateOpData(kind: string, data: unknown): VaultOp {
       closed(["device_id", "public_key", "name"]);
       if (typeof d.device_id !== "string" || !isDeviceId(d.device_id)) bad("bad device id");
       if (typeof d.public_key !== "string" || d.public_key.length === 0) bad("bad public key");
-      base64UrlDecode(d.public_key); // throws on malformed encoding
+      let publicKey: Uint8Array;
+      try {
+        publicKey = base64UrlDecode(d.public_key);
+      } catch {
+        bad("bad public key encoding");
+      }
+      if (publicKey.length !== 32) bad("public key must be 32 bytes");
+      if (deviceIdFromPublicKey(publicKey, blake3Bytes) !== d.device_id) bad("device id does not match public key");
       return { kind: "device.add", device_id: d.device_id, public_key: d.public_key, name: requireString(d.name, "name", 128) };
     }
     case "device.revoke": {
@@ -361,15 +373,28 @@ export function validateEnvelope(value: unknown): OpEnvelope {
   if (typeof v.device_id !== "string" || !isDeviceId(v.device_id)) bad("bad device id");
   if (typeof v.seq !== "number" || !Number.isSafeInteger(v.seq) || v.seq < 1) bad("bad sequence");
   if (typeof v.op_id !== "string") bad("bad op id");
-  const parsed = parseOpId(v.op_id);
+  let parsed: { deviceId: string; seq: number };
+  try {
+    parsed = parseOpId(v.op_id);
+  } catch {
+    bad("bad op id");
+  }
   if (parsed.deviceId !== v.device_id || parsed.seq !== v.seq) bad("op id does not match device/sequence");
   if (v.prev !== null && (typeof v.prev !== "string" || !/^[0-9a-f]{64}$/u.test(v.prev))) bad("bad prev hash");
   if (typeof v.nonce !== "string" || !/^[0-9a-f]{48}$/u.test(v.nonce)) bad("bad nonce");
   if (typeof v.payload !== "string") bad("bad payload");
-  base64UrlDecode(v.payload);
+  try {
+    base64UrlDecode(v.payload);
+  } catch {
+    bad("bad payload encoding");
+  }
   if (typeof v.payload_blake3 !== "string" || !/^[0-9a-f]{64}$/u.test(v.payload_blake3)) bad("bad payload hash");
   if (typeof v.sig !== "string") bad("bad signature");
-  base64UrlDecode(v.sig);
+  try {
+    base64UrlDecode(v.sig);
+  } catch {
+    bad("bad signature encoding");
+  }
   return value as unknown as OpEnvelope;
 }
 
@@ -383,6 +408,7 @@ export interface OpenEnvelopeOptions {
 
 /** Verifies signature and payload hash, then decrypts and validates the op. */
 export function openEnvelope(envelope: OpEnvelope, options: OpenEnvelopeOptions): { op: VaultOp; payload: OpPayload; hlc: Hlc } {
+  validateEnvelope(envelope);
   if (envelope.vault_id !== options.vaultId) {
     throw new SvError("PERMISSION_DENIED", "operation belongs to a different vault");
   }

@@ -15,7 +15,7 @@ import * as path from "node:path";
 import { randomBytes } from "node:crypto";
 import { Vault, type FileEntry } from "../../core/vault-api/vault.ts";
 import { SvError, isSvError } from "../../packages/protocol/errors.ts";
-import { normalizeVaultPath, pathKey, dirname, basename } from "../../core/model/path.ts";
+import { normalizeVaultPath, pathKey, dirname, basename, likePrefix } from "../../core/model/path.ts";
 import type { FileManifest } from "../../core/model/manifest.ts";
 import { bytesToHex } from "../../packages/protocol/ids.ts";
 import { SyncEngine } from "../../core/sync-engine/engine.ts";
@@ -52,6 +52,7 @@ interface WriteHandle {
 }
 
 const MAX_READ = 1024 * 1024;
+const MAX_TRUNCATE_BYTES = 64 * 1024 * 1024 * 1024;
 const STAGING_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 export class VaultService {
@@ -338,7 +339,7 @@ export class VaultService {
     if (target === "") return true;
     const key = pathKey(target);
     if (this.vault.repo.db.get("SELECT 1 AS x FROM directories WHERE path_key = ? AND deleted_hlc IS NULL", key) !== undefined) return true;
-    return this.vault.repo.db.get("SELECT 1 AS x FROM active_paths WHERE path_key LIKE ? LIMIT 1", `${key}/%`) !== undefined;
+    return this.vault.repo.db.get("SELECT 1 AS x FROM active_paths WHERE path_key LIKE ? ESCAPE '\\' LIMIT 1", likePrefix(key)) !== undefined;
   }
 
   private async openWrite(target: string, truncate: boolean): Promise<{ handle: string; size: number; created: boolean }> {
@@ -530,6 +531,7 @@ export class VaultService {
 
   private async truncate(target: string, size: number): Promise<void> {
     if (!Number.isSafeInteger(size) || size < 0) throw new SvError("UNSUPPORTED_OPERATION", "invalid truncate size");
+    if (size > MAX_TRUNCATE_BYTES) throw new SvError("UNSUPPORTED_OPERATION", "truncate size exceeds the supported maximum");
     const existing = this.vault.entryByPath(target);
     if (!existing && size === 0) {
       await this.vault.writeFileAtPath(target, new Uint8Array(0));
@@ -541,7 +543,8 @@ export class VaultService {
       const currentSize = existing?.size ?? 0;
       const copyLength = Math.min(size, currentSize);
       if (existing && copyLength > 0) await this.copyVersionRangeToFile(existing.versionId, 0, copyLength, file);
-      if (size > currentSize) await file.write(Buffer.alloc(size - currentSize), 0, size - currentSize, currentSize);
+      // Sparse extension: never allocate the whole delta in memory.
+      await file.truncate(size);
       await file.sync();
     } finally {
       await file.close();
@@ -594,6 +597,7 @@ export class VaultService {
   /** ftruncate on an open write handle (must not race the close-time commit). */
   private async truncateOpen(id: string, size: number): Promise<{ size: number }> {
     if (!Number.isSafeInteger(size) || size < 0) throw new SvError("UNSUPPORTED_OPERATION", "invalid truncate size");
+    if (size > MAX_TRUNCATE_BYTES) throw new SvError("UNSUPPORTED_OPERATION", "truncate size exceeds the supported maximum");
     const handle = this.handleFor(id);
     if (!handle.file) throw new SvError("UNSUPPORTED_OPERATION", "write handle is closed", { details: { fs_errno: "EBADF" } });
     await this.ensurePrefetched(handle, size);

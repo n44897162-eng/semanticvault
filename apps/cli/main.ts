@@ -7,17 +7,20 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import * as readline from "node:readline";
+import { fileURLToPath } from "node:url";
 import { Vault } from "../../core/vault-api/vault.ts";
+import { trustDevice } from "../../core/vault-api/join.ts";
+import { pathKey } from "../../core/model/path.ts";
 import { HttpRelayClient } from "../../core/sync-engine/relay-client.ts";
 import { SyncEngine } from "../../core/sync-engine/engine.ts";
 import { SvError, isSvError } from "../../packages/protocol/errors.ts";
 import { base64UrlDecode, base64UrlEncode, bytesToHex, hexToBytes } from "../../packages/protocol/ids.ts";
 import { generateDeviceKeypair } from "../../core/crypto/device.ts";
-import { createEnrollment } from "../../core/sync-engine/enroll.ts";
+import { createEnrollment, verifyEnrollment } from "../../core/sync-engine/enroll.ts";
 import { recoveryProof } from "../../core/crypto/recovery.ts";
 import { unlockKeyFile, validateKeyFile } from "../../core/crypto/keys.ts";
 import {
-  beginJoin, completePairing, createPairingInvite, finishJoin, type PairingGrant, type PairingInvite, type PairingInviteSecret,
+  beginJoin, completePairing, createPairingInvite, finishJoin, type PairingGrant, type PairingInvite, type PairingInviteSecret, type PairingInviterIdentity,
 } from "../../core/crypto/pairing.ts";
 
 interface ParsedArgs {
@@ -81,7 +84,7 @@ async function readPassphrase(args: ParsedArgs): Promise<string> {
   const fromEnv = process.env.SV_PASSPHRASE;
   if (fromEnv && fromEnv.length > 0) return fromEnv;
   const file = flag(args, "--passphrase-file");
-  if (file) return (await fsp.readFile(file, "utf8")).trim();
+  if (file) return (await fsp.readFile(file, "utf8")).replace(/\r?\n$/u, "");
   if (!process.stdin.isTTY) {
     throw new SvError("PERMISSION_DENIED", "no passphrase available", {
       hint: "设置 SV_PASSPHRASE 或使用 --passphrase-file（非交互环境不会提示输入）。",
@@ -304,15 +307,20 @@ async function main(): Promise<void> {
           const temp = `${out}.${process.pid}.tmp`;
           const handle = await fsp.open(temp, "w", 0o600);
           try {
-            for await (const chunk of vault.readStream(fileId)) {
-              await handle.write(chunk);
-              written += chunk.length;
+            try {
+              for await (const chunk of vault.readStream(fileId)) {
+                await handle.write(chunk);
+                written += chunk.length;
+              }
+              await handle.sync();
+            } finally {
+              await handle.close();
             }
-            await handle.sync();
-          } finally {
-            await handle.close();
+            await fsp.rename(temp, out);
+          } catch (error) {
+            await fsp.rm(temp, { force: true }).catch(() => undefined);
+            throw error;
           }
-          await fsp.rename(temp, out);
           process.stderr.write(`wrote ${written} bytes to ${out}\n`);
         } else {
           for await (const chunk of vault.readStream(fileId)) {
@@ -369,14 +377,19 @@ async function main(): Promise<void> {
         const target = args.positional[1];
         if (!target) throw new SvError("UNSUPPORTED_OPERATION", "usage: sv rm <vaultDir> <path>");
         const normalized = target.replace(/^\/+|\/+$/gu, "");
-        const isDirectory =
-          vault.repo.db.get("SELECT 1 AS x FROM directories WHERE path_key = ? AND deleted_hlc IS NULL", normalized.toLowerCase()) !== undefined ||
-          vault.listDirectory(normalized).directories.length > 0 ||
-          vault.listDirectory(normalized).files.length > 1;
-        if (isDirectory) {
-          throw new SvError("UNSUPPORTED_OPERATION", "directory removal is not implemented in v1", {
-            hint: "删除目录中的文件（sv rm <file>）即可；空目录记录可保留。v1 不提供递归删除，避免误删。",
-          });
+        if (normalized === "") throw new SvError("UNSUPPORTED_OPERATION", "cannot remove the vault root");
+        const entry = vault.entryByPath(normalized);
+        if (!entry) {
+          const key = pathKey(normalized);
+          const isDirectory =
+            vault.repo.db.get("SELECT 1 AS x FROM directories WHERE path_key = ? AND deleted_hlc IS NULL", key) !== undefined ||
+            vault.listDirectory(normalized).directories.length > 0 ||
+            vault.listDirectory(normalized).files.length > 0;
+          if (isDirectory) {
+            throw new SvError("UNSUPPORTED_OPERATION", "directory removal is not implemented in v1", {
+              hint: "删除目录中的文件（sv rm <file>）即可；空目录记录可保留。v1 不提供递归删除，避免误删。",
+            });
+          }
         }
         const result = await vault.remove(target);
         process.stdout.write(`deleted ${target} (tombstone for ${result.fileId}; content retained)\n`);
@@ -604,14 +617,7 @@ async function main(): Promise<void> {
       });
       try {
         for (const device of kit.devices.slice(1)) {
-          vault.repo.upsertDevice({
-            device_id: device.device_id,
-            public_key: device.public_key,
-            name: device.name,
-            added_at: Date.now(),
-            added_by: null,
-            last_hlc: null,
-          });
+          trustDevice(vault.repo, device.device_id, device.public_key, device.name, Date.now());
         }
         vault.repo.setSetting("relay_url", relayUrl);
         const client = relayFor(vault, relayUrl);
@@ -711,9 +717,21 @@ async function main(): Promise<void> {
           if (!secretPath || !requestPath || !code || !outPath) {
             throw new SvError("UNSUPPORTED_OPERATION", "usage: sv pair grant <vaultDir> --secret secret.json --request request.json --code 123456 --out grant.json");
           }
-          const secret = JSON.parse(await fsp.readFile(secretPath, "utf8")) as { invite: PairingInvite; ephemeral_secret: string };
+          const secret = JSON.parse(await fsp.readFile(secretPath, "utf8")) as {
+            invite: PairingInvite;
+            ephemeral_secret: string;
+            inviter?: PairingInviterIdentity;
+          };
           const request = JSON.parse(await fsp.readFile(requestPath, "utf8")) as Parameters<typeof completePairing>[1];
-          const state: PairingInviteSecret = { invite: secret.invite, ephemeral_secret: hexToBytes(secret.ephemeral_secret), master_key: vault.keys.masterKey };
+          const state: PairingInviteSecret = {
+            invite: secret.invite,
+            ephemeral_secret: hexToBytes(secret.ephemeral_secret),
+            master_key: vault.keys.masterKey,
+            inviter: secret.inviter ?? {
+              device_id: vault.deviceId,
+              public_key: base64UrlEncode(vault.device.publicKey),
+            },
+          };
           const grant = completePairing(state, request, code);
           const joinerPublicKey = base64UrlDecode(request.joiner_public_key);
           await vault.enrollDevice(request.joiner_device_id, bytesToHex(joinerPublicKey), request.joiner_device_name);
@@ -761,14 +779,22 @@ async function main(): Promise<void> {
           grant: PairingGrant;
           enrollment: Parameters<typeof HttpRelayClient.prototype.enrollDevice>[0];
           relay_url: string | null;
-          inviter: { device_id: string; public_key: string; name: string };
+          inviter?: { device_id: string; public_key: string; name: string };
         };
         const joinerState = {
           ephemeral_secret: hexToBytes(stateFile.ephemeral_secret),
-          ephemeral_pub: base64UrlEncode(hexToBytes(stateFile.public_key)),
+          ephemeral_pub: stateFile.request.joiner_ephemeral_pub,
           request: stateFile.request,
         };
         const masterKey = finishJoin(joinerState, grantFile.grant, invite);
+        const inviterDeviceId = grantFile.grant.inviter_device_id;
+        const inviterPublicKey = base64UrlDecode(grantFile.grant.inviter_public_key);
+        if (
+          grantFile.enrollment.enrollment.authorizer !== inviterDeviceId ||
+          !verifyEnrollment({ vaultId: invite.vault_id, enrollment: grantFile.enrollment, authorizerPublicKey: inviterPublicKey })
+        ) {
+          throw new SvError("PERMISSION_DENIED", "enrollment authorization does not match the pairing grant inviter");
+        }
         const privateKey = hexToBytes(stateFile.private_key);
         const publicKey = hexToBytes(stateFile.public_key);
         const deviceId = stateFile.request.joiner_device_id;
@@ -792,9 +818,9 @@ async function main(): Promise<void> {
           deviceName: stateFile.request.joiner_device_name,
           deviceKeypair: { privateKey, publicKey },
           trustedPeer: {
-            deviceId: grantFile.inviter.device_id,
-            publicKeyHex: bytesToHex(base64UrlDecode(grantFile.inviter.public_key)),
-            name: grantFile.inviter.name,
+            deviceId: inviterDeviceId,
+            publicKeyHex: bytesToHex(inviterPublicKey),
+            name: grantFile.inviter?.name ?? "inviter",
           },
         });
         try {
@@ -835,13 +861,17 @@ async function main(): Promise<void> {
           return;
         }
         if (action === "invite") {
-          const invite = createPairingInvite(vault.keys.masterKey, vault.vaultId);
+          const inviter: PairingInviterIdentity = {
+            device_id: vault.deviceId,
+            public_key: base64UrlEncode(vault.device.publicKey),
+          };
+          const invite = createPairingInvite(vault.keys.masterKey, vault.vaultId, inviter);
           const secretFile = flag(args, "--secret");
           const outFile = flag(args, "--out");
           const secretPayload: PairingInviteSecret = invite;
           if (outFile) await fsp.writeFile(outFile, `${JSON.stringify(invite.invite, null, 2)}\n`, { mode: 0o600 });
           if (secretFile) {
-            await fsp.writeFile(secretFile, `${JSON.stringify({ invite: invite.invite, ephemeral_secret: bytesToHex(invite.ephemeral_secret) }, null, 2)}\n`, { mode: 0o600 });
+            await fsp.writeFile(secretFile, `${JSON.stringify({ invite: invite.invite, ephemeral_secret: bytesToHex(invite.ephemeral_secret), inviter: invite.inviter }, null, 2)}\n`, { mode: 0o600 });
           }
           output(args, { invite: invite.invite, secret_file: secretFile ?? null }, () => {
             process.stdout.write(`${JSON.stringify(invite.invite, null, 2)}\n`);
@@ -923,7 +953,10 @@ unless a relay is configured explicitly.
 `);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) {
+const entryPath = path.resolve(fileURLToPath(import.meta.url));
+const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : "";
+const isEntryPoint = process.platform === "win32" ? invokedPath.toLowerCase() === entryPath.toLowerCase() : invokedPath === entryPath;
+if (isEntryPoint) {
   // Piping CLI output into `head`/`less` must not print a stack trace.
   const ignoreEpipe = (error: NodeJS.ErrnoException): void => {
     if (error.code === "EPIPE") process.exit(0);

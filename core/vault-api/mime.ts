@@ -26,8 +26,7 @@ export function detectContentType(path: string, sniff?: Uint8Array): string {
   const slash = path.lastIndexOf("/");
   if (dot > slash + 1) {
     const ext = path.slice(dot + 1).toLowerCase();
-    const known = BY_EXTENSION[ext];
-    if (known) return known;
+    if (Object.hasOwn(BY_EXTENSION, ext)) return BY_EXTENSION[ext]!;
   }
   if (sniff && sniff.length > 0) {
     if (sniff.subarray(0, 8192).includes(0)) return "application/octet-stream";

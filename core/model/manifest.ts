@@ -50,7 +50,11 @@ export interface FileManifest {
   readonly format_digest: string;
 }
 
-const MIME_RE = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,126}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}$/iu;
+export const MIME_RE = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,126}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}$/iu;
+
+export function isValidContentType(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 255 && MIME_RE.test(value);
+}
 
 export function validateChunkerParams(value: unknown): ChunkerParams {
   const bad = (why: string): never => {
@@ -164,7 +168,7 @@ export function validateManifest(value: unknown): FileManifest {
   if (new Set(sortedParents).size !== sortedParents.length) bad("duplicate parent version ids");
   if (typeof v.size !== "number" || !Number.isSafeInteger(v.size) || v.size < 0) bad("bad size");
   if (typeof v.content_blake3 !== "string" || !/^[0-9a-f]{64}$/.test(v.content_blake3)) bad("bad content_blake3");
-  if (typeof v.content_type !== "string" || !MIME_RE.test(v.content_type) || v.content_type.length > 255) bad("bad content_type");
+  if (!isValidContentType(v.content_type)) bad("bad content_type");
   const chunker = validateChunkerParams(v.chunker);
   if (!Array.isArray(v.chunks)) bad("chunks must be an array");
   const chunks = v.chunks as unknown[];

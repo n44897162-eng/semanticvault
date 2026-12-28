@@ -9,7 +9,7 @@
 
 import { x25519 } from "@noble/curves/ed25519.js";
 import { randomBytes } from "@noble/hashes/utils.js";
-import { SvError, base64UrlDecode, base64UrlEncode, bytesToHex, canonicalBytes, isVaultId } from "../protocol/ids-shim.ts";
+import { SvError, base64UrlDecode, base64UrlEncode, bytesToHex, canonicalBytes, deviceIdFromPublicKey, isDeviceId, isVaultId } from "../protocol/ids-shim.ts";
 import { blake3Bytes, hkdf32 } from "./hash.ts";
 import { decryptObject, encryptObject } from "./aead.ts";
 import type { DeviceKeypair } from "./device.ts";
@@ -25,10 +25,16 @@ export interface PairingInvite {
   readonly expires_at: number;
 }
 
+export interface PairingInviterIdentity {
+  readonly device_id: string;
+  readonly public_key: string;
+}
+
 export interface PairingInviteSecret {
   readonly invite: PairingInvite;
   readonly ephemeral_secret: Uint8Array;
   readonly master_key: Uint8Array;
+  readonly inviter?: PairingInviterIdentity;
 }
 
 export interface PairingRequest {
@@ -46,6 +52,31 @@ export interface PairingGrant {
   readonly join_request_digest: string;
   readonly wrapped_master: { readonly nonce: string; readonly ciphertext: string };
   readonly granted_at: number;
+  readonly inviter_device_id: string;
+  readonly inviter_public_key: string;
+}
+
+function grantAad(vaultId: string, inviterDeviceId: string, inviterPublicKey: Uint8Array): Uint8Array {
+  return new TextEncoder().encode(`sv1/pairing-grant/${vaultId}/${inviterDeviceId}/${bytesToHex(inviterPublicKey)}`);
+}
+
+function decodeInviterIdentity(identity: PairingInviterIdentity): Uint8Array {
+  if (typeof identity.device_id !== "string" || !isDeviceId(identity.device_id)) {
+    throw new SvError("CORRUPT_METADATA", "pairing inviter device id is invalid");
+  }
+  if (typeof identity.public_key !== "string") {
+    throw new SvError("CORRUPT_METADATA", "pairing inviter public key is invalid");
+  }
+  let publicKey: Uint8Array;
+  try {
+    publicKey = base64UrlDecode(identity.public_key);
+  } catch (cause) {
+    throw new SvError("CORRUPT_METADATA", "pairing inviter public key is invalid", { cause });
+  }
+  if (publicKey.length !== 32 || deviceIdFromPublicKey(publicKey, blake3Bytes) !== identity.device_id) {
+    throw new SvError("CORRUPT_METADATA", "pairing inviter identity does not match its public key");
+  }
+  return publicKey;
 }
 
 function transcript(invite: PairingInvite, joinerEphemeralPub: string, joinerPublicKey: string): Uint8Array {
@@ -66,9 +97,19 @@ export function pairingCode(invite: PairingInvite, joinerEphemeralPub: string, j
   return String(n % 1_000_000).padStart(6, "0");
 }
 
-export function createPairingInvite(masterKey: Uint8Array, vaultId: string, now = Date.now()): PairingInviteSecret {
+export function createPairingInvite(masterKey: Uint8Array, vaultId: string, now?: number): PairingInviteSecret;
+export function createPairingInvite(masterKey: Uint8Array, vaultId: string, inviter?: PairingInviterIdentity, now?: number): PairingInviteSecret;
+export function createPairingInvite(
+  masterKey: Uint8Array,
+  vaultId: string,
+  inviterOrNow?: PairingInviterIdentity | number,
+  now = Date.now(),
+): PairingInviteSecret {
   if (!isVaultId(vaultId)) throw new Error("invalid vault id");
   if (masterKey.length !== 32) throw new Error("master key must be 32 bytes");
+  const inviter = typeof inviterOrNow === "object" ? inviterOrNow : undefined;
+  const timestamp = typeof inviterOrNow === "number" ? inviterOrNow : now;
+  if (inviter) decodeInviterIdentity(inviter);
   const ephemeralSecret = x25519.utils.randomSecretKey();
   const inviterEphemeralPub = x25519.getPublicKey(ephemeralSecret);
   const invite: PairingInvite = {
@@ -76,10 +117,10 @@ export function createPairingInvite(masterKey: Uint8Array, vaultId: string, now 
     vault_id: vaultId,
     invite_id: bytesToHex(randomBytes(8)),
     inviter_ephemeral_pub: base64UrlEncode(inviterEphemeralPub),
-    created_at: now,
-    expires_at: now + PAIRING_TTL_MS,
+    created_at: timestamp,
+    expires_at: timestamp + PAIRING_TTL_MS,
   };
-  return { invite, ephemeral_secret: ephemeralSecret, master_key: masterKey };
+  return { invite, ephemeral_secret: ephemeralSecret, master_key: masterKey, ...(inviter ? { inviter } : {}) };
 }
 
 function sharedKey(secret: Uint8Array, peerPub: string, inviteId: string, purpose: string): Uint8Array {
@@ -133,8 +174,21 @@ export function completePairing(
       hint: "不要授权：短码不一致说明可能被中间人；重新生成邀请。",
     });
   }
+  let joinerPublicKey: Uint8Array;
+  try {
+    joinerPublicKey = base64UrlDecode(request.joiner_public_key);
+  } catch (cause) {
+    throw new SvError("PERMISSION_DENIED", "joiner public key is invalid", { cause });
+  }
+  if (joinerPublicKey.length !== 32 || deviceIdFromPublicKey(joinerPublicKey, blake3Bytes) !== request.joiner_device_id) {
+    throw new SvError("PERMISSION_DENIED", "joiner device id does not match its public key");
+  }
+  if (!state.inviter) {
+    throw new SvError("PERMISSION_DENIED", "pairing invitation is missing the inviter identity");
+  }
+  const inviterPublicKey = decodeInviterIdentity(state.inviter);
   const wrapKey = sharedKey(state.ephemeral_secret, request.joiner_ephemeral_pub, invite.invite_id, "master");
-  const wrapped = encryptObject(wrapKey, state.master_key, new TextEncoder().encode(`sv1/pairing-grant/${invite.vault_id}`));
+  const wrapped = encryptObject(wrapKey, state.master_key, grantAad(invite.vault_id, state.inviter.device_id, inviterPublicKey));
   // Only the wrapped master key is returned: the joining device creates and
   // seals its own signing key locally, so no private key ever crosses devices.
   return {
@@ -142,21 +196,40 @@ export function completePairing(
     join_request_digest: bytesToHex(blake3Bytes(canonicalBytes(request as unknown as Record<string, unknown>))),
     wrapped_master: { nonce: base64UrlEncode(wrapped.nonce), ciphertext: base64UrlEncode(wrapped.bytes.subarray(1 + 24)) },
     granted_at: now,
+    inviter_device_id: state.inviter.device_id,
+    inviter_public_key: state.inviter.public_key,
   };
 }
 
 /** Joiner side, step 2: unwrap the master key after the user confirmed the code. */
 export function finishJoin(state: JoinerState, grant: PairingGrant, invite: PairingInvite): Uint8Array {
   if (grant.format_version !== 1) throw new SvError("UNSUPPORTED_OPERATION", "unsupported pairing grant version");
+  const expectedDigest = bytesToHex(blake3Bytes(canonicalBytes(state.request as unknown as Record<string, unknown>)));
+  if (grant.join_request_digest !== expectedDigest) {
+    throw new SvError("PERMISSION_DENIED", "pairing grant does not match this join request");
+  }
+  const inviterPublicKey = decodeInviterIdentity({
+    device_id: grant.inviter_device_id,
+    public_key: grant.inviter_public_key,
+  });
   const wrapKey = sharedKey(state.ephemeral_secret, invite.inviter_ephemeral_pub, invite.invite_id, "master");
-  const nonce = base64UrlDecode(grant.wrapped_master.nonce);
-  const ct = base64UrlDecode(grant.wrapped_master.ciphertext);
+  let nonce: Uint8Array;
+  let ct: Uint8Array;
+  try {
+    nonce = base64UrlDecode(grant.wrapped_master.nonce);
+    ct = base64UrlDecode(grant.wrapped_master.ciphertext);
+  } catch (cause) {
+    throw new SvError("CORRUPT_METADATA", "pairing grant wrap block is invalid", { cause });
+  }
+  if (nonce.length !== 24 || ct.length === 0) {
+    throw new SvError("CORRUPT_METADATA", "pairing grant wrap block is invalid");
+  }
   const bytes = new Uint8Array(1 + nonce.length + ct.length);
   bytes[0] = 1;
   bytes.set(nonce, 1);
   bytes.set(ct, 1 + nonce.length);
   try {
-    return decryptObject(wrapKey, bytes, new TextEncoder().encode(`sv1/pairing-grant/${invite.vault_id}`));
+    return decryptObject(wrapKey, bytes, grantAad(invite.vault_id, grant.inviter_device_id, inviterPublicKey));
   } catch (cause) {
     throw new SvError("MAC_VERIFICATION_FAILED", "pairing grant failed authentication", { cause });
   }
