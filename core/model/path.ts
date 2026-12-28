@@ -118,6 +118,16 @@ export function pathKey(path: string): string {
   return normalizeVaultPath(path).normalize("NFC").toLowerCase();
 }
 
+/** Escapes LIKE wildcards so a literal path key can be embedded in a pattern. */
+export function escapeLike(value: string): string {
+  return value.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_");
+}
+
+/** LIKE pattern matching every descendant of a path key; use with ESCAPE '\'. */
+export function likePrefix(key: string): string {
+  return `${escapeLike(key)}/%`;
+}
+
 export function pathComponents(path: string): string[] {
   return normalizeVaultPath(path).split("/");
 }

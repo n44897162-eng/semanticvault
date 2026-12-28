@@ -45,6 +45,9 @@ async function waitMounted(child: ReturnType<typeof spawn>, dir: string): Promis
         resolve();
       }
     });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      buffer += chunk.toString();
+    });
     child.once("exit", (code) => {
       clearTimeout(timer);
       reject(new Error(`launcher exited early (${code}); log: ${buffer.slice(-800)}`));

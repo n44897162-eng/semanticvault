@@ -71,6 +71,8 @@ const BODY_EXCERPT_BYTES = 256 * 1024; // indexed text cap per version
 export class Repo {
   readonly db: VaultDb;
   private localDeviceId: string | null = null;
+  private readonly manifestCache = new Map<string, FileManifest>();
+  private static readonly MANIFEST_CACHE_LIMIT = 256;
 
   constructor(db: VaultDb) {
     this.db = db;
@@ -234,7 +236,7 @@ export class Repo {
     this.db.run(
       `INSERT INTO devices (device_id, public_key, name, added_at, added_by, last_hlc)
        VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT(device_id) DO UPDATE SET name = excluded.name, public_key = excluded.public_key`,
+       ON CONFLICT(device_id) DO UPDATE SET name = excluded.name`,
       row.device_id,
       row.public_key,
       row.name,
@@ -359,7 +361,11 @@ export class Repo {
       .all<{ version_id: string }>(
         `SELECT v.version_id FROM file_versions v
          WHERE v.file_id = ?
-           AND NOT EXISTS (SELECT 1 FROM version_parents p WHERE p.parent_id = v.version_id)
+           AND NOT EXISTS (
+             SELECT 1 FROM version_parents p
+             JOIN file_versions pv ON pv.version_id = p.version_id
+             WHERE p.parent_id = v.version_id AND pv.file_id = v.file_id
+           )
          ORDER BY v.created_hlc DESC, v.version_id DESC`,
         fileId,
       )
@@ -382,17 +388,43 @@ export class Repo {
   }
 
   insertManifest(versionId: string, manifest: FileManifest): void {
+    const json = canonicalJson(manifest as unknown as Record<string, unknown>);
     this.db.run(
       "INSERT INTO manifests (version_id, manifest_json, manifest_digest) VALUES (?, ?, ?)",
       versionId,
-      canonicalJson(manifest as unknown as Record<string, unknown>),
-      blake3Hex(canonicalJson(manifest as unknown as Record<string, unknown>)),
+      json,
+      blake3Hex(json),
     );
+    this.cacheManifest(versionId, manifest);
+  }
+
+  private cacheManifest(versionId: string, manifest: FileManifest): void {
+    if (this.manifestCache.has(versionId)) this.manifestCache.delete(versionId);
+    if (this.manifestCache.size >= Repo.MANIFEST_CACHE_LIMIT) {
+      const oldest = this.manifestCache.keys().next().value;
+      if (oldest !== undefined) this.manifestCache.delete(oldest);
+    }
+    this.manifestCache.set(versionId, manifest);
   }
 
   getManifest(versionId: string): FileManifest | undefined {
-    const row = this.db.get<{ manifest_json: string }>("SELECT manifest_json FROM manifests WHERE version_id = ?", versionId);
-    return row ? (JSON.parse(row.manifest_json) as FileManifest) : undefined;
+    const cached = this.manifestCache.get(versionId);
+    if (cached) {
+      this.manifestCache.delete(versionId);
+      this.manifestCache.set(versionId, cached);
+      return cached;
+    }
+    const row = this.db.get<{ manifest_json: string; manifest_digest: string }>(
+      "SELECT manifest_json, manifest_digest FROM manifests WHERE version_id = ?",
+      versionId,
+    );
+    if (!row) return undefined;
+    const manifest = JSON.parse(row.manifest_json) as FileManifest;
+    if (blake3Hex(canonicalJson(manifest as unknown as Record<string, unknown>)) !== row.manifest_digest) {
+      throw svError("CORRUPT_METADATA", `manifest digest mismatch for version ${versionId}`);
+    }
+    this.cacheManifest(versionId, manifest);
+    return manifest;
   }
 
   insertChunks(chunks: readonly ChunkRef[], versionId: string): void {
@@ -615,16 +647,20 @@ export class Repo {
   }
 
   // --------------------------------------------------------------- notes
-  setNote(op: { opId: string; fileId: string; text: string; hlc: string; deviceId: string }): void {
+  /** Inserts note history and applies last-writer-wins by HLC to the current note. */
+  setNote(op: { opId: string; fileId: string; text: string; hlc: string; deviceId: string }): boolean {
     this.db.run("INSERT INTO note_history (file_id, text, hlc, device_id, op_id) VALUES (?, ?, ?, ?, ?)", op.fileId, op.text, op.hlc, op.deviceId, op.opId);
-    this.db.run(
-      "INSERT INTO notes (file_id, text, hlc, device_id, op_id) VALUES (?, ?, ?, ?, ?) ON CONFLICT(file_id) DO UPDATE SET text = excluded.text, hlc = excluded.hlc, device_id = excluded.device_id, op_id = excluded.op_id",
+    const result = this.db.run(
+      `INSERT INTO notes (file_id, text, hlc, device_id, op_id) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(file_id) DO UPDATE SET text = excluded.text, hlc = excluded.hlc, device_id = excluded.device_id, op_id = excluded.op_id
+       WHERE excluded.hlc > notes.hlc`,
       op.fileId,
       op.text,
       op.hlc,
       op.deviceId,
       op.opId,
     );
+    return result.changes > 0;
   }
 
   getNote(fileId: string): { text: string; hlc: string; device_id: string; op_id: string } | undefined {
@@ -704,6 +740,15 @@ export class Repo {
     return row?.envelope_hash ?? null;
   }
 
+  envelopeHashAtSeq(deviceId: string, seq: number): string | null {
+    const row = this.db.get<{ envelope_hash: string | null }>(
+      "SELECT envelope_hash FROM metadata_ops WHERE device_id = ? AND seq = ?",
+      deviceId,
+      seq,
+    );
+    return row?.envelope_hash ?? null;
+  }
+
   unuploadedOps(limit = 500): OpRow[] {
     return this.db.all<OpRow>("SELECT * FROM metadata_ops WHERE uploaded = 0 ORDER BY recorded_at, device_id, seq LIMIT ?", limit);
   }
@@ -746,6 +791,84 @@ export class Repo {
 
   removePendingOp(opId: string): void {
     this.db.run("DELETE FROM pending_ops WHERE op_id = ?", opId);
+  }
+
+  addPoisonOp(row: {
+    op_id: string;
+    server_seq: number;
+    device_id: string;
+    device_seq: number;
+    error_code: string;
+    error_message: string;
+    envelope_json: string;
+    quarantined_at: number;
+  }): void {
+    this.db.run(
+      `INSERT INTO poison_ops (op_id, server_seq, device_id, device_seq, error_code, error_message, envelope_json, attempts, quarantined_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+       ON CONFLICT(op_id) DO UPDATE SET
+         server_seq = excluded.server_seq,
+         device_id = excluded.device_id,
+         device_seq = excluded.device_seq,
+         error_code = excluded.error_code,
+         error_message = excluded.error_message,
+         envelope_json = excluded.envelope_json,
+         attempts = poison_ops.attempts + 1,
+         quarantined_at = excluded.quarantined_at`,
+      row.op_id,
+      row.server_seq,
+      row.device_id,
+      row.device_seq,
+      row.error_code,
+      row.error_message.slice(0, 500),
+      row.envelope_json,
+      row.quarantined_at,
+    );
+  }
+
+  poisonOps(): {
+    op_id: string;
+    server_seq: number;
+    device_id: string;
+    device_seq: number;
+    error_code: string;
+    error_message: string;
+    envelope_json: string;
+    attempts: number;
+  }[] {
+    return this.db
+      .all<{
+        op_id: string;
+        server_seq: number;
+        device_id: string;
+        device_seq: number;
+        error_code: string;
+        error_message: string;
+        envelope_json: string;
+        attempts: number;
+      }>("SELECT op_id, server_seq, device_id, device_seq, error_code, error_message, envelope_json, attempts FROM poison_ops ORDER BY server_seq, op_id")
+      .map((row) => ({
+        ...row,
+        server_seq: Number(row.server_seq),
+        device_seq: Number(row.device_seq),
+        attempts: Number(row.attempts),
+      }));
+  }
+
+  removePoisonOp(opId: string): void {
+    this.db.run("DELETE FROM poison_ops WHERE op_id = ?", opId);
+  }
+
+  poisonedSeqs(deviceId: string): Set<number> {
+    const rows = this.db.all<{ device_seq: number }>(
+      "SELECT device_seq FROM poison_ops WHERE device_id = ? AND device_seq > 0",
+      deviceId,
+    );
+    return new Set(rows.map((row) => Number(row.device_seq)));
+  }
+
+  isPoisonedSeq(deviceId: string, seq: number): boolean {
+    return this.db.get("SELECT 1 AS x FROM poison_ops WHERE device_id = ? AND device_seq = ? LIMIT 1", deviceId, seq) !== undefined;
   }
 
   lastAppliedSeq(deviceId: string): number {

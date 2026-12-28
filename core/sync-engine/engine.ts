@@ -15,7 +15,7 @@ import { canonicalJson } from "../../packages/protocol/canonical.ts";
 import type { Vault } from "../vault-api/vault.ts";
 import { decryptObject } from "../crypto/aead.ts";
 import { verify } from "../crypto/device.ts";
-import { canonicalOpPayload, openEnvelope, type OpEnvelope } from "../crdt/ops.ts";
+import { canonicalOpPayload, openEnvelope, validateEnvelope, type OpEnvelope } from "../crdt/ops.ts";
 import type { RelayTransport } from "./relay-client.ts";
 
 export type SyncPhase =
@@ -106,7 +106,8 @@ export class SyncEngine {
     let deferredOps = 0;
     let downloadedObjects = 0;
     let duplicateOps = 0;
-    let cursor = Number(this.vault.repo.getCursor("relay") ?? 0);
+    const storedCursor = Number(this.vault.repo.getCursor("relay") ?? 0);
+    let cursor = Number.isSafeInteger(storedCursor) && storedCursor >= 0 ? storedCursor : 0;
     try {
       await this.phase("DISCOVER", async () => {
         await this.transport.head();
@@ -180,21 +181,38 @@ export class SyncEngine {
       if (envelopes.length === 0) break;
       try {
         const result = await this.transport.appendOps(envelopes);
-        this.vault.repo.markUploaded(pending.map((row) => row.op_id));
-        uploaded += result.accepted + result.duplicated;
+        const confirmed = result.accepted + result.duplicated;
+        if (confirmed !== envelopes.length) {
+          issues.push({
+            phase: "VERIFY",
+            code: "OUTCOME_UNKNOWN",
+            message: `relay acknowledged ${confirmed} of ${envelopes.length} operations; will retry`,
+            retryable: true,
+          });
+          break;
+        }
+        uploaded += confirmed;
         // A revocation performed offline must also reach the relay, otherwise the
-        // revoked device keeps write access.
-        for (const row of pending) {
-          if (row.kind !== "device.revoke") continue;
+        // revoked device keeps write access.  Revocation operations stay
+        // unuploaded until the relay confirms the device revocation so a failed
+        // call is retried on the next synchronization pass.
+        const revocations = pending.filter((row) => row.kind === "device.revoke");
+        const ordinary = pending.filter((row) => row.kind !== "device.revoke");
+        if (ordinary.length > 0) this.vault.repo.markUploaded(ordinary.map((row) => row.op_id));
+        let revocationFailed = false;
+        for (const row of revocations) {
           try {
             const payload = JSON.parse(row.payload_json) as { data?: { device_id?: string } };
             const target = payload.data?.device_id;
             if (target) await this.transport.revokeDevice(target);
+            this.vault.repo.markUploaded([row.op_id]);
           } catch (error) {
+            revocationFailed = true;
             const sv = isSvError(error) ? error : new SvError("NETWORK_UNAVAILABLE", String(error));
             issues.push({ phase: "VERIFY", code: sv.code, message: `relay revocation failed: ${sv.message}`, retryable: sv.retryable, opId: row.op_id });
           }
         }
+        if (revocationFailed) break;
       } catch (error) {
         const sv = isSvError(error) ? error : new SvError("NETWORK_UNAVAILABLE", String(error));
         issues.push({ phase: "VERIFY", code: sv.code, message: sv.message, retryable: sv.retryable });
@@ -214,16 +232,27 @@ export class SyncEngine {
     }
   }
 
-  private applyEnvelope(envelope: OpEnvelope, serverSeq: number): "applied" | "duplicate" | "deferred" | "tampered" {
+  private applyEnvelope(envelope: OpEnvelope, serverSeq: number): "applied" | "duplicate" | "deferred" {
     const repo = this.vault.repo;
+    validateEnvelope(envelope);
     if (repo.hasOp(envelope.op_id)) return "duplicate";
     // Per-device operations form a strict chain; never apply a later sequence
-    // before the earlier ones are durable, otherwise a hole in the chain could
-    // hide an operation forever.
-    const expectedSeq = repo.lastAppliedSeq(envelope.device_id) + 1;
-    if (envelope.seq > expectedSeq) {
-      repo.addPendingOp(envelope.op_id, envelope.device_id, envelope.seq, canonicalJson(envelope as unknown as Record<string, unknown>));
-      return "deferred";
+    // before the earlier ones are durable, unless the missing predecessors are
+    // known poison operations that have been quarantined.
+    const lastApplied = repo.lastAppliedSeq(envelope.device_id);
+    if (envelope.seq > lastApplied + 1) {
+      const poisoned = repo.poisonedSeqs(envelope.device_id);
+      let missing = false;
+      for (let seq = lastApplied + 1; seq < envelope.seq; seq++) {
+        if (!poisoned.has(seq)) {
+          missing = true;
+          break;
+        }
+      }
+      if (missing) {
+        repo.addPendingOp(envelope.op_id, envelope.device_id, envelope.seq, canonicalJson(envelope as unknown as Record<string, unknown>));
+        return "deferred";
+      }
     }
     let opened: { op: import("../crdt/ops.ts").VaultOp; payload: unknown; hlc: import("../model/hlc.ts").Hlc };
     try {
@@ -235,12 +264,17 @@ export class SyncEngine {
         decrypt: (key, bytes, aad) => decryptObject(key, bytes, aad),
       });
     } catch (error) {
-      const sv = isSvError(error) ? error : new SvError("CORRUPT_METADATA", String(error));
+      const sv = isSvError(error) ? error : new SvError("CORRUPT_METADATA", error instanceof Error ? error.message : String(error));
       if (sv.code === "DEPENDENCY_MISSING") {
         repo.addPendingOp(envelope.op_id, envelope.device_id, envelope.seq, canonicalJson(envelope as unknown as Record<string, unknown>));
         return "deferred";
       }
       throw new SvError(sv.code, `operation ${envelope.op_id} failed verification: ${sv.message}`, { cause: error });
+    }
+    const prevApplied = envelope.seq === 1 ? null : repo.envelopeHashAtSeq(envelope.device_id, envelope.seq - 1);
+    const predecessorPoisoned = envelope.seq > 1 && prevApplied === null && repo.isPoisonedSeq(envelope.device_id, envelope.seq - 1);
+    if (!predecessorPoisoned && envelope.prev !== prevApplied) {
+      throw new SvError("PERMISSION_DENIED", `operation ${envelope.op_id} does not chain to the previous envelope for this device`);
     }
     const hlc = opened.hlc ?? null;
     if (!hlc) throw new SvError("CORRUPT_METADATA", "operation has no HLC");
@@ -260,13 +294,82 @@ export class SyncEngine {
       void serverSeq;
       return "applied";
     } catch (error) {
-      const sv = isSvError(error) ? error : new SvError("CORRUPT_METADATA", String(error));
-      if (sv.code === "DEPENDENCY_MISSING") {
+      if (!isSvError(error)) throw error;
+      if (error.code === "DEPENDENCY_MISSING") {
         this.vault.repo.addPendingOp(envelope.op_id, envelope.device_id, envelope.seq, canonicalJson(envelope as unknown as Record<string, unknown>));
         return "deferred";
       }
-      throw new SvError(sv.code, `operation ${envelope.op_id} could not be applied: ${sv.message}`, { cause: error });
+      throw new SvError(error.code, `operation ${envelope.op_id} could not be applied: ${error.message}`, { cause: error });
     }
+  }
+
+  private quarantineEnvelope(envelope: unknown, serverSeq: number, error: SvError, issues: SyncIssue[], fallbackOpId?: string): void {
+    const env = (typeof envelope === "object" && envelope !== null ? envelope : {}) as Partial<OpEnvelope>;
+    const opId = typeof env.op_id === "string" && env.op_id.length > 0 ? env.op_id : fallbackOpId ?? `poison:${serverSeq}`;
+    const deviceId = typeof env.device_id === "string" && env.device_id.length > 0 ? env.device_id : "unknown";
+    const deviceSeq = typeof env.seq === "number" && Number.isSafeInteger(env.seq) && env.seq > 0 ? env.seq : 0;
+    this.vault.repo.addPoisonOp({
+      op_id: opId,
+      server_seq: serverSeq,
+      device_id: deviceId,
+      device_seq: deviceSeq,
+      error_code: error.code,
+      error_message: error.message,
+      envelope_json: safeEnvelopeJson(envelope),
+      quarantined_at: this.options.now(),
+    });
+    issues.push({
+      phase: "FETCH_APPLY_OPERATIONS",
+      code: error.code,
+      message: `quarantined operation ${opId}: ${error.message}`,
+      retryable: error.retryable,
+      opId,
+    });
+  }
+
+  private async retryPoisonOps(issues: SyncIssue[]): Promise<{ applied: number; duplicates: number }> {
+    const repo = this.vault.repo;
+    const poisoned = repo.poisonOps().filter((row) => Number(row.server_seq) > 0);
+    if (poisoned.length === 0) return { applied: 0, duplicates: 0 };
+    const bySeq = new Map<number, (typeof poisoned)[number]>();
+    for (const row of poisoned) bySeq.set(Number(row.server_seq), row);
+    const minSeq = Math.min(...bySeq.keys());
+    const maxSeq = Math.max(...bySeq.keys());
+    let cursor = minSeq - 1;
+    let applied = 0;
+    let duplicates = 0;
+    for (let iteration = 0; iteration < this.options.maxPhaseIterations && cursor < maxSeq; iteration++) {
+      const limit = Math.min(this.options.fetchBatchSize, maxSeq - cursor);
+      const batch = await this.transport.fetchOps(cursor, limit);
+      if (batch.envelopes.length === 0) break;
+      let advanced = false;
+      for (const entry of batch.envelopes) {
+        if (entry.serverSeq > cursor) {
+          cursor = entry.serverSeq;
+          advanced = true;
+        }
+        const row = bySeq.get(entry.serverSeq);
+        if (!row) continue;
+        try {
+          const outcome = this.applyEnvelope(entry.envelope, entry.serverSeq);
+          if (outcome === "applied") {
+            applied++;
+            repo.removePoisonOp(row.op_id);
+          } else if (outcome === "duplicate") {
+            duplicates++;
+            repo.removePoisonOp(row.op_id);
+          } else {
+            // Deferred operations are buffered in pending_ops for a later dependency.
+            repo.removePoisonOp(row.op_id);
+          }
+        } catch (error) {
+          if (!isSvError(error)) throw error;
+          this.quarantineEnvelope(entry.envelope, entry.serverSeq, error, issues);
+        }
+      }
+      if (!advanced || batch.envelopes.length < limit) break;
+    }
+    return { applied, duplicates };
   }
 
   private async fetchAndApply(startCursor: number, issues: SyncIssue[]): Promise<{ cursor: number; fetched: number; applied: number; deferred: number; duplicates: number }> {
@@ -275,22 +378,32 @@ export class SyncEngine {
     let applied = 0;
     let deferred = 0;
     let duplicates = 0;
+    const retried = await this.retryPoisonOps(issues);
+    applied += retried.applied;
+    duplicates += retried.duplicates;
     for (let iteration = 0; iteration < this.options.maxPhaseIterations; iteration++) {
       const batch = await this.transport.fetchOps(cursor, this.options.fetchBatchSize);
       if (batch.envelopes.length === 0) break;
       fetched += batch.envelopes.length;
       for (const entry of batch.envelopes) {
-        const outcome = this.applyEnvelope(entry.envelope, entry.serverSeq);
+        let outcome: "applied" | "duplicate" | "deferred" | "poisoned";
+        try {
+          outcome = this.applyEnvelope(entry.envelope, entry.serverSeq);
+        } catch (error) {
+          if (!isSvError(error)) throw error;
+          this.quarantineEnvelope(entry.envelope, entry.serverSeq, error, issues);
+          outcome = "poisoned";
+        }
         if (outcome === "applied") {
           applied++;
         } else if (outcome === "duplicate") {
           duplicates++;
-        } else {
+        } else if (outcome === "deferred") {
           // The operation is durably buffered in pending_ops, so the cursor may
           // safely move past it; it is retried as soon as its dependency lands.
           deferred++;
         }
-        cursor = entry.serverSeq;
+        cursor = Math.max(cursor, entry.serverSeq);
       }
       this.vault.repo.setCursor("relay", String(cursor));
       if (batch.envelopes.length < this.options.fetchBatchSize) break;
@@ -305,7 +418,18 @@ export class SyncEngine {
       if (pending.length === 0) break;
       let progressed = false;
       for (const row of pending) {
-        if (row.seq !== this.vault.repo.lastAppliedSeq(row.device_id) + 1) continue;
+        const lastApplied = this.vault.repo.lastAppliedSeq(row.device_id);
+        if (row.seq > lastApplied + 1) {
+          const poisoned = this.vault.repo.poisonedSeqs(row.device_id);
+          let missing = false;
+          for (let seq = lastApplied + 1; seq < row.seq; seq++) {
+            if (!poisoned.has(seq)) {
+              missing = true;
+              break;
+            }
+          }
+          if (missing) continue;
+        }
         if (row.attempts >= 5) {
           if (row.attempts === 5) {
             issues.push({
@@ -317,8 +441,21 @@ export class SyncEngine {
           }
           continue;
         }
+        let envelope: OpEnvelope | null = null;
         try {
-          const envelope = JSON.parse(row.envelope_json) as OpEnvelope;
+          envelope = JSON.parse(row.envelope_json) as OpEnvelope;
+        } catch (error) {
+          this.vault.repo.removePendingOp(row.op_id);
+          this.quarantineEnvelope(
+            null,
+            0,
+            new SvError("CORRUPT_METADATA", `pending operation envelope is not valid JSON: ${error instanceof Error ? error.message : String(error)}`),
+            issues,
+            row.op_id,
+          );
+          continue;
+        }
+        try {
           const outcome = this.applyEnvelope(envelope, 0);
           if (outcome === "applied" || outcome === "duplicate") {
             this.vault.repo.removePendingOp(row.op_id);
@@ -330,17 +467,16 @@ export class SyncEngine {
             progressed = false;
           }
         } catch (error) {
-          const sv = isSvError(error) ? error : new SvError("CORRUPT_METADATA", String(error));
-          if (sv.code === "DEPENDENCY_MISSING") {
+          if (!isSvError(error)) throw error;
+          if (error.code === "DEPENDENCY_MISSING") {
             progressed = false;
             continue;
           }
-          // Never discard an operation: quarantine it with diagnostics until a
-          // human (or a future dependency) resolves it.
-          this.vault.repo.markPendingError(row.op_id, `${sv.code}: ${sv.message}`);
-          if (row.attempts === 0) {
-            issues.push({ phase: "MERGE", code: sv.code, message: sv.message, retryable: sv.retryable, opId: row.op_id });
-          }
+          // Verification/application failure: move the operation to the poison
+          // quarantine so it cannot wedge the device stream, and keep it for
+          // diagnostics and retry.
+          this.vault.repo.removePendingOp(row.op_id);
+          this.quarantineEnvelope(envelope, 0, error, issues, row.op_id);
         }
       }
       if (!progressed) break;
@@ -475,6 +611,18 @@ function envelopeHashOf(envelope: OpEnvelope): string {
   // Local hash of the signed envelope, used for the per-device chain and stored
   // so a device can detect a relay that rewrote history.
   return bytesToHex(blake3Envelope(envelope));
+}
+
+function safeEnvelopeJson(envelope: unknown): string {
+  try {
+    return canonicalJson(envelope as Record<string, unknown>);
+  } catch {
+    try {
+      return JSON.stringify(envelope) ?? "null";
+    } catch {
+      return "null";
+    }
+  }
 }
 
 import { blake3Bytes } from "../crypto/hash.ts";

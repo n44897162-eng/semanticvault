@@ -377,6 +377,22 @@ UPDATE files SET display_path = (
 CREATE INDEX files_display_path ON files(display_path_key);
 `;
 
+const M9 = `
+CREATE TABLE poison_ops (
+  op_id          TEXT PRIMARY KEY,
+  server_seq     INTEGER NOT NULL,
+  device_id      TEXT NOT NULL,
+  device_seq     INTEGER NOT NULL DEFAULT 0,
+  error_code     TEXT NOT NULL,
+  error_message  TEXT NOT NULL,
+  envelope_json  TEXT NOT NULL,
+  attempts       INTEGER NOT NULL DEFAULT 1,
+  quarantined_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX poison_ops_by_device_seq ON poison_ops(device_id, device_seq);
+CREATE INDEX poison_ops_by_server_seq ON poison_ops(server_seq);
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, name: "initial", sql: M1 },
   { version: 2, name: "directories-and-selection", sql: M2 },
@@ -386,5 +402,6 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 6, name: "current-version-column", sql: M6 },
   { version: 7, name: "trigram-fulltext", sql: M7 },
   { version: 8, name: "path-winners-and-file-stats", sql: M8 },
+  { version: 9, name: "poison-op-quarantine", sql: M9 },
 ];
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]!.version;

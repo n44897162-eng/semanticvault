@@ -13,7 +13,13 @@ export function makeTmpDir(prefix = "sv-test-"): string {
 }
 
 export function cleanupTmpDirs(): void {
-  for (const dir of created) fs.rmSync(dir, { recursive: true, force: true });
+  for (const dir of created) {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    } catch {
+      // Windows may still hold SQLite WAL handles at process exit; cleanup is best-effort.
+    }
+  }
   created.clear();
 }
 

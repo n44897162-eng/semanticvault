@@ -9,7 +9,7 @@ import { VaultDb } from "../metadata/db.ts";
 import { Repo } from "../metadata/repo.ts";
 import { createKeyFileFromMaster, deriveVaultKeys, type Argon2Params, type VaultKeys } from "../crypto/keys.ts";
 import { generateDeviceKeypair, sealDeviceKey, type DeviceKeypair } from "../crypto/device.ts";
-import { deviceIdFromPublicKey } from "../../packages/protocol/ids.ts";
+import { deviceIdFromPublicKey, hexToBytes, isDeviceId } from "../../packages/protocol/ids.ts";
 import { blake3Bytes } from "../crypto/hash.ts";
 import { canonicalJson } from "../../packages/protocol/canonical.ts";
 import { SvError, bytesToHex } from "../protocol/ids-shim.ts";
@@ -96,5 +96,9 @@ export async function bootstrapVault(options: JoinOptions): Promise<Bootstrapped
 /** Seeds trust for a peer device before any of its operations arrive. */
 export function trustDevice(repo: Repo, deviceId: string, publicKeyHex: string, name: string, now = Date.now()): void {
   if (!/^[0-9a-f]{64}$/u.test(publicKeyHex)) throw new SvError("CORRUPT_METADATA", "peer public key must be 32-byte hex");
+  if (!isDeviceId(deviceId)) throw new SvError("CORRUPT_METADATA", "peer device id is invalid");
+  if (deviceIdFromPublicKey(hexToBytes(publicKeyHex), blake3Bytes) !== deviceId) {
+    throw new SvError("CORRUPT_METADATA", "peer device id does not match its public key");
+  }
   repo.upsertDevice({ device_id: deviceId, public_key: publicKeyHex, name, added_at: now, added_by: null, last_hlc: null });
 }

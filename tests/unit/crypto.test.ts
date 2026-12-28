@@ -88,17 +88,32 @@ test("device keys: sign/verify and sealed-at-rest round-trip", () => {
 
 test("pairing: matching code releases the master key, wrong code refuses", () => {
   const device = generateDeviceKeypair();
+  const inviterDevice = generateDeviceKeypair();
   const masterKey = new Uint8Array(32).fill(5);
   const vaultId = `vlt_${"b".repeat(32)}`;
-  const inviter = createPairingInvite(masterKey, vaultId);
+  const inviter = createPairingInvite(masterKey, vaultId, {
+    device_id: inviterDevice.deviceId,
+    public_key: Buffer.from(inviterDevice.publicKey).toString("base64url"),
+  });
   const joiner = beginJoin(inviter.invite, device, "new phone");
   assert.equal(joiner.request.code, pairingCode(inviter.invite, joiner.ephemeral_pub, joiner.request.joiner_public_key));
   assert.match(joiner.request.code, /^[0-9]{6}$/);
   const wrong = joiner.request.code === "000000" ? "000001" : "000000";
   assert.throws(() => completePairing(inviter, joiner.request, wrong), (e: unknown) => e instanceof SvError && e.code === "PERMISSION_DENIED");
   const grant = completePairing(inviter, joiner.request, joiner.request.code);
+  assert.equal(grant.inviter_device_id, inviterDevice.deviceId);
+  assert.equal(grant.inviter_public_key, Buffer.from(inviterDevice.publicKey).toString("base64url"));
   const recovered = finishJoin(joiner, grant, inviter.invite);
   assert.equal(bytesToHex(recovered), bytesToHex(masterKey));
+  // Tampering with the inviter identity or the request digest must fail.
+  assert.throws(
+    () => finishJoin(joiner, { ...grant, inviter_device_id: device.deviceId, inviter_public_key: Buffer.from(device.publicKey).toString("base64url") }, inviter.invite),
+    (e: unknown) => e instanceof SvError && (e.code === "MAC_VERIFICATION_FAILED" || e.code === "CORRUPT_METADATA"),
+  );
+  assert.throws(
+    () => finishJoin(joiner, { ...grant, join_request_digest: "0".repeat(64) }, inviter.invite),
+    (e: unknown) => e instanceof SvError && e.code === "PERMISSION_DENIED",
+  );
   const expired = { ...inviter, invite: { ...inviter.invite, expires_at: Date.now() - 1 } };
   assert.throws(() => completePairing(expired, joiner.request, joiner.request.code), SvError);
   const digest = blake3Hex(masterKey);

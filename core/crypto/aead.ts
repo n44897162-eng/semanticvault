@@ -55,6 +55,11 @@ export function encryptObject(key: Uint8Array, plaintext: Uint8Array, aad: Uint8
  * caller must never fall back to unauthenticated bytes.
  */
 export function decryptObject(key: Uint8Array, object: Uint8Array, aad: Uint8Array): Uint8Array {
+  if (object.length > MAX_OBJECT_BYTES) {
+    throw new SvError("UNSUPPORTED_OPERATION", "object exceeds the maximum accepted size", {
+      details: { length: object.length, max: MAX_OBJECT_BYTES },
+    });
+  }
   if (object.length < OBJECT_OVERHEAD) {
     throw new SvError("MAC_VERIFICATION_FAILED", "ciphertext is shorter than the object header", {
       details: { length: object.length },

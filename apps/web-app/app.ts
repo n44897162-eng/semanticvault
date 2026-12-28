@@ -13,7 +13,8 @@ import { decryptObject } from "../../core/crypto/aead.ts";
 import { blake3Hex } from "../../core/crypto/hash.ts";
 import { generateDeviceKeypair, type DeviceKeypair } from "../../core/crypto/device.ts";
 import { beginJoin, finishJoin, type JoinerState, type PairingGrant, type PairingInvite } from "../../core/crypto/pairing.ts";
-import { HttpRelayClient } from "../../core/sync-engine/relay-client.ts";
+import { HttpRelayClient, type EnrollDeviceRequest } from "../../core/sync-engine/relay-client.ts";
+import { verifyEnrollment } from "../../core/sync-engine/enroll.ts";
 import { Projection, type ProjectedEntry, type ProjectedVersion } from "../../core/crdt/projection.ts";
 import { extractText, isIndexableText } from "../../core/indexer/text.ts";
 import { kmac } from "../../core/cas/ids.ts";
@@ -151,7 +152,14 @@ async function startSession(init: {
     invite: { format_version: 1, vault_id: init.vaultId, invite_id: "", inviter_ephemeral_pub: "", created_at: 0, expires_at: 0 },
     device: init.device,
     joiner: { ephemeral_secret: new Uint8Array(32), ephemeral_pub: "", request: { format_version: 1, invite_id: "", joiner_ephemeral_pub: "", joiner_public_key: "", joiner_device_id: "", joiner_device_name: "", code: "" } },
-    grant: { format_version: 1, join_request_digest: "", wrapped_master: { nonce: "", ciphertext: "" }, granted_at: 0 },
+    grant: {
+      format_version: 1,
+      join_request_digest: "",
+      wrapped_master: { nonce: "", ciphertext: "" },
+      granted_at: 0,
+      inviter_device_id: init.inviterDeviceId,
+      inviter_public_key: init.inviterPublicKey,
+    },
     enrollment: null,
     inviter: { device_id: init.inviterDeviceId, public_key: init.inviterPublicKey, name: "inviter" },
     relayUrl: init.relayUrl,
@@ -199,13 +207,15 @@ async function pullOps(): Promise<void> {
   try {
     let applied = 0;
     let deferred = 0;
+    let rejected = 0;
     for (let page = 0; page < 200; page++) {
       const batch = await client.fetchOps(session.cursor, 200);
       if (batch.envelopes.length === 0) break;
       for (const item of batch.envelopes) {
         const outcome = projection.applyEnvelope(item.envelope);
         if (outcome === "applied") applied++;
-        if (outcome === "deferred") deferred++;
+        else if (outcome === "deferred") deferred++;
+        else if (outcome === "rejected") rejected++;
         session.cursor = Math.max(session.cursor, item.serverSeq);
         await storeEnvelope(session.vaultId, item.serverSeq, item.envelope).catch(() => undefined);
       }
@@ -213,7 +223,10 @@ async function pullOps(): Promise<void> {
     }
     setStatus(`已同步元数据 · 操作 ${projection.stats().ops} · 待处理 ${projection.stats().deferred}`);
     broadcast?.postMessage("refreshed");
-    if (deferred > 0) notice(`${deferred} 个操作依赖尚未到达，稍后会自动重试。`);
+    const notices: string[] = [];
+    if (deferred > 0) notices.push(`${deferred} 个操作依赖尚未到达，稍后会自动重试。`);
+    if (rejected > 0) notices.push(`${rejected} 个操作校验失败，已隔离并跳过。`);
+    if (notices.length > 0) notice(notices.join(" "), rejected > 0 ? "error" : "info");
     void applied;
   } catch (error) {
     const message = isSvError(error) ? `${error.code}: ${error.message}` : String(error);
@@ -406,7 +419,14 @@ async function onGenerateRequest(): Promise<void> {
     return;
   }
   const device = generateDeviceKeypair();
-  const joiner = beginJoin(invite, device, "browser");
+  let joiner: JoinerState;
+  try {
+    joiner = beginJoin(invite, device, "browser");
+  } catch (error) {
+    const message = isSvError(error) ? `${error.code}: ${error.message}` : error instanceof Error ? error.message : String(error);
+    notice(`无法生成配对请求：${message}`, "error");
+    return;
+  }
   $<HTMLTextAreaElement>("request-output").value = JSON.stringify(joiner.request, null, 2);
   $("code-display").textContent = joiner.request.code;
   $<HTMLButtonElement>("unlock").disabled = false;
@@ -428,26 +448,35 @@ async function onUnlock(): Promise<void> {
   try {
     const parsed = JSON.parse(grantText) as {
       grant: PairingGrant;
-      enrollment: unknown;
+      enrollment: EnrollDeviceRequest;
       relay_url: string | null;
-      inviter: { device_id: string; public_key: string; name: string };
+      inviter?: { device_id: string; public_key: string; name: string };
     };
     // A wrong code aborts inside finishJoin (authentication failure) without
     // releasing any key material.
     const masterKey = finishJoin(joined.joiner, parsed.grant, joined.invite);
     const relayUrl = parsed.relay_url ?? $<HTMLInputElement>("relay-input").value.trim();
     if (!relayUrl) throw new SvError("UNSUPPORTED_OPERATION", "缺少 Relay 地址");
-    // Persist the enrollment payload for the first call; the relay treats an
-    // already-enrolled device as idempotent.
-    const enrollment = parsed.enrollment as Parameters<HttpRelayClient["enrollDevice"]>[0];
+    // The inviter identity comes from the authenticated grant, never from the
+    // unauthenticated top-level `inviter` field; cross-check the enrollment.
+    const inviterDeviceId = parsed.grant.inviter_device_id;
+    const inviterPublicKey = parsed.grant.inviter_public_key;
+    const enrollment = parsed.enrollment;
+    if (
+      !enrollment ||
+      enrollment.enrollment.authorizer !== inviterDeviceId ||
+      !verifyEnrollment({ vaultId: joined.invite.vault_id, enrollment, authorizerPublicKey: base64urlBytes(inviterPublicKey) })
+    ) {
+      throw new SvError("PERMISSION_DENIED", "enrollment authorization does not match the pairing grant inviter");
+    }
     const device = joined.device;
     await startSession({
       vaultId: joined.invite.vault_id,
       masterKey,
       device,
       relayUrl,
-      inviterDeviceId: parsed.inviter.device_id,
-      inviterPublicKey: parsed.inviter.public_key,
+      inviterDeviceId,
+      inviterPublicKey,
       startCursor: 0,
       enrollment,
     });

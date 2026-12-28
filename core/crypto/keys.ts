@@ -36,7 +36,8 @@ export const DEFAULT_ARGON2_PARAMS: Readonly<Omit<Argon2Params, "salt">> = {
   p_cost: 1,
 };
 
-const KDF_BOUNDS = { minMemory: 8 * 1024, maxMemory: 1024 * 1024, minTime: 1, maxTime: 16, minParallel: 1, maxParallel: 8 };
+const KDF_BOUNDS = { minMemory: 8 * 1024, maxMemory: 256 * 1024, minTime: 1, maxTime: 8, minParallel: 1, maxParallel: 4 };
+const MAX_WRAP_CIPHERTEXT_BYTES = 1024;
 
 export interface VaultKeyFile {
   readonly format_version: 1;
@@ -82,8 +83,10 @@ function deriveKek(passphrase: string, params: Argon2Params): Uint8Array {
     !Number.isSafeInteger(m) ||
     m < KDF_BOUNDS.minMemory ||
     m > KDF_BOUNDS.maxMemory ||
+    !Number.isSafeInteger(t) ||
     t < KDF_BOUNDS.minTime ||
     t > KDF_BOUNDS.maxTime ||
+    !Number.isSafeInteger(p) ||
     p < KDF_BOUNDS.minParallel ||
     p > KDF_BOUNDS.maxParallel
   ) {
@@ -134,20 +137,43 @@ export function validateKeyFile(value: unknown): VaultKeyFile {
   const bad = (why: string): never => {
     throw new SvError("CORRUPT_METADATA", `vault key file is invalid: ${why}`);
   };
+  const decode = (text: string, why: string): Uint8Array => {
+    try {
+      return base64UrlDecode(text);
+    } catch {
+      return bad(why);
+    }
+  };
   if (typeof value !== "object" || value === null || Array.isArray(value)) bad("not an object");
   const v = value as Record<string, unknown>;
   if (v.format_version !== 1) bad("unsupported format_version");
   if (typeof v.vault_id !== "string" || !isVaultId(v.vault_id)) bad("bad vault_id");
   const kdfRaw = v.kdf as Record<string, unknown> | undefined;
-  if (!kdfRaw || kdfRaw.algo !== "argon2id") bad("bad kdf");
+  if (!kdfRaw || typeof kdfRaw !== "object" || kdfRaw.algo !== "argon2id") bad("bad kdf");
   const kdf = kdfRaw as Record<string, unknown>;
   if (typeof kdf.salt !== "string" || typeof kdf.m_cost_kib !== "number" || typeof kdf.t_cost !== "number" || typeof kdf.p_cost !== "number") {
     bad("bad kdf parameters");
   }
-  const wrap = v.wrap as Record<string, unknown> | undefined;
-  if (!wrap || wrap.algo !== "xchacha20poly1305" || typeof wrap.nonce !== "string" || typeof wrap.ciphertext !== "string") {
-    bad("bad wrap block");
+  const salt = decode(kdf.salt as string, "bad kdf salt encoding");
+  if (salt.length !== 16) bad("kdf salt must be 16 bytes");
+  const m = kdf.m_cost_kib as number;
+  const t = kdf.t_cost as number;
+  const p = kdf.p_cost as number;
+  if (
+    !Number.isSafeInteger(m) || m < KDF_BOUNDS.minMemory || m > KDF_BOUNDS.maxMemory ||
+    !Number.isSafeInteger(t) || t < KDF_BOUNDS.minTime || t > KDF_BOUNDS.maxTime ||
+    !Number.isSafeInteger(p) || p < KDF_BOUNDS.minParallel || p > KDF_BOUNDS.maxParallel
+  ) {
+    bad("kdf parameters outside the supported safety bounds");
   }
+  const wrap = v.wrap as Record<string, unknown> | undefined;
+  if (!wrap || typeof wrap !== "object" || wrap.algo !== "xchacha20poly1305" || typeof wrap.nonce !== "string" || typeof wrap.ciphertext !== "string") {
+    return bad("bad wrap block");
+  }
+  const nonce = decode(wrap.nonce as string, "bad wrap nonce encoding");
+  if (nonce.length !== 24) bad("wrap nonce must be 24 bytes");
+  const ciphertext = decode(wrap.ciphertext as string, "bad wrap ciphertext encoding");
+  if (ciphertext.length === 0 || ciphertext.length > MAX_WRAP_CIPHERTEXT_BYTES) bad("bad wrap ciphertext length");
   if (typeof v.verifier !== "string" || !/^[0-9a-f]{32}$/.test(v.verifier)) bad("bad verifier");
   return value as VaultKeyFile;
 }

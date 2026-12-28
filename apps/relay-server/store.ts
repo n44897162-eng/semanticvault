@@ -8,10 +8,11 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { SvError } from "../../packages/protocol/errors.ts";
-import { bytesToHex } from "../../packages/protocol/ids.ts";
+import { base64UrlDecode, bytesToHex, hexToBytes } from "../../packages/protocol/ids.ts";
 import { canonicalJson } from "../../packages/protocol/canonical.ts";
 import { blake3Hex, blake3Bytes } from "../../core/crypto/hash.ts";
-import { envelopeDigest, type OpEnvelope } from "../../core/crdt/ops.ts";
+import { verify as verifySignature } from "../../core/crypto/device.ts";
+import { envelopeDigest, signingInput, validateEnvelope, type OpEnvelope } from "../../core/crdt/ops.ts";
 
 export interface RelayConfig {
   readonly dataDir: string;
@@ -221,7 +222,8 @@ export class RelayStore {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       let head = vault.head_seq;
-      for (const envelope of envelopes) {
+      for (const raw of envelopes) {
+        const envelope = validateEnvelope(raw);
         const existing = this.db
           .prepare("SELECT envelope_hash FROM ops WHERE vault_id = ? AND op_id = ?")
           .get(vaultId, envelope.op_id) as { envelope_hash: string } | undefined;
@@ -232,6 +234,9 @@ export class RelayStore {
             continue; // idempotent retry
           }
           throw new SvError("ALREADY_EXISTS", "an operation with this id but different content already exists");
+        }
+        if (envelope.vault_id !== vaultId) {
+          throw new SvError("PERMISSION_DENIED", "operation belongs to a different vault");
         }
         const device = this.requireActiveDevice(vaultId, envelope.device_id);
         if (envelope.seq !== device.last_seq + 1) {
@@ -244,6 +249,25 @@ export class RelayStore {
         }
         if (bytesToHex(blake3BytesOfBase64(envelope.payload)) !== envelope.payload_blake3) {
           throw new SvError("HASH_MISMATCH", "operation payload hash mismatch");
+        }
+        let signature: Uint8Array;
+        try {
+          signature = base64UrlDecode(envelope.sig);
+        } catch {
+          throw new SvError("PERMISSION_DENIED", "operation signature encoding is invalid");
+        }
+        const signingPayload = {
+          protocol: envelope.protocol,
+          vault_id: envelope.vault_id,
+          device_id: envelope.device_id,
+          seq: envelope.seq,
+          op_id: envelope.op_id,
+          prev: envelope.prev,
+          nonce: envelope.nonce,
+          payload_blake3: envelope.payload_blake3,
+        };
+        if (!verifySignature(signature, signingInput(signingPayload), hexToBytes(device.public_key))) {
+          throw new SvError("PERMISSION_DENIED", "operation signature is invalid");
         }
         head += 1;
         this.db

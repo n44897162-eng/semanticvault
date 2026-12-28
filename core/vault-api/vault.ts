@@ -16,7 +16,7 @@ import {
 } from "../protocol/ids-shim.ts";
 import { DEFAULT_CHUNKER, buildManifest, validateManifest, type ChunkerParams, type FileManifest } from "../model/manifest.ts";
 import { compareHlc, decodeHlc, encodeHlc, hlcNow, maxHlc, type Hlc } from "../model/hlc.ts";
-import { conflictPath, basename as pathBasename, dirname as pathDirname, isInside, joinPath, normalizeVaultPath, pathKey } from "../model/path.ts";
+import { conflictPath, basename as pathBasename, dirname as pathDirname, escapeLike, isInside, joinPath, likePrefix, normalizeVaultPath, pathKey } from "../model/path.ts";
 import { VaultDb } from "../metadata/db.ts";
 import { Repo, type FileRow, type VersionRow } from "../metadata/repo.ts";
 import { ObjectStore } from "../cas/objects.ts";
@@ -112,6 +112,7 @@ export interface SearchQuery {
   readonly modifiedBefore?: number;
   readonly hasConflict?: boolean;
   readonly localOnly?: boolean;
+  readonly includeDeleted?: boolean;
   readonly limit?: number;
 }
 
@@ -497,7 +498,7 @@ export class Vault {
 
   /** True when an active path exists underneath this key (so the key is a directory). */
   private hasDescendantPaths(key: string): boolean {
-    return this.repository.db.get<{ x: number }>("SELECT 1 AS x FROM active_paths WHERE path_key LIKE ? LIMIT 1", `${key}/%`) !== undefined;
+    return this.repository.db.get<{ x: number }>("SELECT 1 AS x FROM active_paths WHERE path_key LIKE ? ESCAPE '\\' LIMIT 1", likePrefix(key)) !== undefined;
   }
 
   private assertNamespaceAvailable(target: string, fileId: string): void {
@@ -888,13 +889,13 @@ export class Vault {
     const fromKey = pathKey(from);
     const toKey = pathKey(to);
     const descendants = this.repository.db.all<{ path: string; path_key: string; file_id: string }>(
-      "SELECT path, path_key, file_id FROM active_paths WHERE path_key LIKE ?",
-      `${fromKey}/%`,
+      "SELECT path, path_key, file_id FROM active_paths WHERE path_key LIKE ? ESCAPE '\\'",
+      likePrefix(fromKey),
     );
     const explicitDirs = this.repository.db.all<{ path_key: string; path: string }>(
-      "SELECT path_key, path FROM directories WHERE deleted_hlc IS NULL AND (path_key = ? OR path_key LIKE ?)",
+      "SELECT path_key, path FROM directories WHERE deleted_hlc IS NULL AND (path_key = ? OR path_key LIKE ? ESCAPE '\\')",
       fromKey,
-      `${fromKey}/%`,
+      likePrefix(fromKey),
     );
     if (descendants.length === 0 && explicitDirs.length === 0) throw new SvError("NOT_FOUND", "directory does not exist", { details: { fs_errno: "ENOENT" } });
     if (this.repository.activeRegistrations(toKey).length > 0) throw new SvError("NAME_CONFLICT", "destination is a file");
@@ -944,7 +945,7 @@ export class Vault {
   async rmdir(targetPath: string): Promise<void> {
     const normalized = normalizeVaultPath(targetPath);
     const key = pathKey(normalized);
-    const descendant = this.repository.db.get<{ x: number }>("SELECT 1 AS x FROM active_paths WHERE path_key LIKE ? LIMIT 1", `${key}/%`);
+    const descendant = this.repository.db.get<{ x: number }>("SELECT 1 AS x FROM active_paths WHERE path_key LIKE ? ESCAPE '\\' LIMIT 1", likePrefix(key));
     if (descendant) {
       throw new SvError("UNSUPPORTED_OPERATION", "directory is not empty", { details: { fs_errno: "ENOTEMPTY" } });
     }
@@ -1026,9 +1027,13 @@ export class Vault {
     if (!chosen) throw new SvError("NOT_FOUND", `file ${fileId} has no versions`);
     const version = this.repository.getVersion(chosen);
     if (!version) throw new SvError("NOT_FOUND", `version ${chosen} does not exist`);
+    // Manifests are validated when written and digest-checked/cached by the
+    // repository; a read only needs the cheap identity cross-check.
     const manifest = this.repository.getManifest(chosen);
     if (!manifest) throw new SvError("CORRUPT_METADATA", `manifest for version ${chosen} is missing`);
-    validateManifest(manifest);
+    if (manifest.version_id !== chosen || manifest.file_id !== version.file_id) {
+      throw new SvError("CORRUPT_METADATA", `manifest for version ${chosen} does not match its version record`);
+    }
     return { versionId: chosen, version, manifest };
   }
 
@@ -1204,12 +1209,12 @@ export class Vault {
     const rows = this.repository.db.all<EntryRow>(
       `${Vault.ENTRY_SELECT}
        WHERE (? = 1 OR f.deleted_hlc IS NULL)
-         AND (? = '' OR f.display_path_key LIKE ?)
+         AND (? = '' OR f.display_path_key LIKE ? ESCAPE '\\')
        ORDER BY COALESCE(f.display_path, f.file_id)
        LIMIT ? OFFSET ?`,
       options.includeDeleted ? 1 : 0,
       prefixKey,
-      prefixKey === "" ? "" : `${prefixKey}/%`,
+      prefixKey === "" ? "" : likePrefix(prefixKey),
       limit,
       offset,
     );
@@ -1282,13 +1287,13 @@ export class Vault {
     this.assertUnlocked();
     const normalized = targetPath === "" ? "" : normalizeVaultPath(targetPath);
     const prefix = normalized === "" ? "" : `${normalized}/`;
-    const prefixKey = normalized === "" ? "" : `${pathKey(normalized)}/%`;
+    const prefixKey = normalized === "" ? "" : likePrefix(pathKey(normalized));
     const out = new Map<string, { name: string; type: "file" | "dir"; size: number }>();
     const rows = this.repository.db.all<{ display_path: string; size: number | null }>(
       `SELECT f.display_path AS display_path, v.size AS size
        FROM files f LEFT JOIN file_versions v ON v.version_id = f.current_version_id
        WHERE f.deleted_hlc IS NULL AND f.display_path IS NOT NULL
-         AND (? = '' OR f.display_path_key LIKE ?)`,
+         AND (? = '' OR f.display_path_key LIKE ? ESCAPE '\\')`,
       normalized === "" ? "" : pathKey(normalized),
       prefixKey,
     );
@@ -1299,7 +1304,7 @@ export class Vault {
       out.set(relative, { name: relative, type: "file", size: Number(row.size ?? 0) });
     }
     const dirs = this.repository.db.all<{ path: string }>(
-      "SELECT path FROM directories WHERE deleted_hlc IS NULL AND (? = '' OR path_key LIKE ?)",
+      "SELECT path FROM directories WHERE deleted_hlc IS NULL AND (? = '' OR path_key LIKE ? ESCAPE '\\')",
       normalized === "" ? "" : pathKey(normalized),
       prefixKey,
     );
@@ -1328,9 +1333,9 @@ export class Vault {
     const prefix = normalized === "" ? "" : `${normalized}/`;
     const directories = new Set<string>();
     const dirRows = this.repository.db.all<{ path: string }>(
-      "SELECT path FROM directories WHERE deleted_hlc IS NULL AND (? = '' OR path_key LIKE ?)",
+      "SELECT path FROM directories WHERE deleted_hlc IS NULL AND (? = '' OR path_key LIKE ? ESCAPE '\\')",
       normalized === "" ? "" : pathKey(normalized),
-      normalized === "" ? "" : `${pathKey(normalized)}/%`,
+      normalized === "" ? "" : likePrefix(pathKey(normalized)),
     );
     for (const row of dirRows) directories.add(row.path);
     const allEntries = this.listEntries({ prefix: normalized, limit: 100_000 });
@@ -1376,7 +1381,7 @@ export class Vault {
         if (!hits.has(row.file_id)) hits.set(row.file_id, { snippet: null, rank: 1e9 });
       }
       const tagLike = text.normalize("NFC").toLowerCase();
-      for (const row of this.repository.db.all<{ file_id: string }>("SELECT DISTINCT file_id FROM tags WHERE lower(tag) = ? OR lower(tag) LIKE ?", tagLike, `%${tagLike.replaceAll("%", "\\%").replaceAll("_", "\\_")}%`)) {
+      for (const row of this.repository.db.all<{ file_id: string }>("SELECT DISTINCT file_id FROM tags WHERE lower(tag) = ? OR lower(tag) LIKE ? ESCAPE '\\'", tagLike, `%${escapeLike(tagLike)}%`)) {
         if (!hits.has(row.file_id)) hits.set(row.file_id, { snippet: null, rank: 1e9 });
       }
       // Trigram cannot match one- or two-character terms; fall back to a bounded
@@ -1388,10 +1393,11 @@ export class Vault {
         }
       }
     }
+    const includeDeleted = query.includeDeleted === true;
     let candidates: FileEntry[];
     if (text && text.length > 0) {
       if (hits.size === 0) return [];
-      candidates = this.entriesForFileIds([...hits.keys()]);
+      candidates = this.entriesForFileIds([...hits.keys()], includeDeleted);
     } else if (query.tags && query.tags.length > 0) {
       const lowered = [...new Set(query.tags.map((tag) => tag.toLowerCase()))];
       const placeholders = lowered.map(() => "?").join(",");
@@ -1405,12 +1411,13 @@ export class Vault {
           Math.min(limit * 2, 1000),
         )
         .map((row) => row.file_id);
-      candidates = this.entriesForFileIds(ids);
+      candidates = this.entriesForFileIds(ids, includeDeleted);
     } else {
-      candidates = this.listEntries({ limit: 200_000 });
+      candidates = this.listEntries({ limit: 200_000, includeDeleted });
     }
     const results: SearchHit[] = [];
     for (const entry of candidates) {
+      if (!includeDeleted && entry.deleted) continue;
       if (query.contentType && entry.contentType !== query.contentType) continue;
       if (query.minSize !== undefined && entry.size < query.minSize) continue;
       if (query.maxSize !== undefined && entry.size > query.maxSize) continue;
@@ -1504,7 +1511,9 @@ export class Vault {
       const b = row.version_b === null ? null : String(row.version_b);
       const selected = resolution === "keep_b" ? b : a;
       this.database.tx(() => {
-        if (selected && resolution !== "keep_both") this.commitOp({ kind: "version.select", file_id: fileId, version_id: selected });
+        // keep_both keeps both branches in history but still selects a baseline
+        // so the file remains writable instead of being stuck in CONTENT_CONFLICT.
+        if (selected) this.commitOp({ kind: "version.select", file_id: fileId, version_id: selected });
         this.commitOp({ kind: "conflict.resolve", conflict_id: conflictIdValue, resolution });
       });
       return;
@@ -1601,6 +1610,7 @@ export class Vault {
 
   // ------------------------------------------------------------ maintenance
   async verify(options: { deep?: boolean; withMac?: boolean } = {}): Promise<VerifyReport> {
+    this.assertUnlocked();
     const deep = options.deep ?? false;
     const withMac = options.withMac ?? true;
     const issues: VerifyIssue[] = [];
@@ -1610,7 +1620,13 @@ export class Vault {
     let checkedChunks = 0;
     const referenced = new Set<string>();
     for (const version of versions) {
-      const manifest = this.repository.getManifest(version.version_id);
+      let manifest: FileManifest | undefined;
+      try {
+        manifest = this.repository.getManifest(version.version_id);
+      } catch (error) {
+        issues.push({ severity: "error", kind: "manifest_invalid", detail: error instanceof Error ? error.message : String(error), fileId: version.file_id, versionId: version.version_id });
+        continue;
+      }
       if (!manifest) {
         issues.push({ severity: "error", kind: "manifest_missing", detail: "version has no stored manifest", fileId: version.file_id, versionId: version.version_id });
         continue;
@@ -1621,28 +1637,36 @@ export class Vault {
         issues.push({ severity: "error", kind: "manifest_invalid", detail: error instanceof Error ? error.message : String(error), fileId: version.file_id, versionId: version.version_id });
         continue;
       }
-      const chunks = await Promise.all(manifest.chunks.map(async (chunk) => {
-        referenced.add(chunk.chunk_id);
-        checkedChunks++;
-        const stored = this.repository.chunkState(chunk.chunk_id, this.device.deviceId);
-        if (!stored || stored.state !== "present") {
-          return null;
-        }
-        if (!this.objectStore.chunkPresentSync(chunk.chunk_id)) {
-          issues.push({ severity: "error", kind: "missing_object", detail: "chunk is marked present but the object file is missing", fileId: version.file_id, versionId: version.version_id, chunkId: chunk.chunk_id });
-          return null;
-        }
-        if (withMac) {
-          try {
-            const sealed = await this.objectStore.readSealed(stored.storage_object_id);
-            this.objectStore.verifyObject(stored.storage_object_id, chunk.chunk_id, sealed);
-          } catch (error) {
-            issues.push({ severity: "error", kind: "chunk_mac_failed", detail: error instanceof Error ? error.message : String(error), fileId: version.file_id, versionId: version.version_id, chunkId: chunk.chunk_id });
-            return null;
+      const currentManifest = manifest;
+      const chunks: (string | null)[] = new Array(currentManifest.chunks.length).fill(null);
+      let nextIndex = 0;
+      const worker = async (): Promise<void> => {
+        for (;;) {
+          const index = nextIndex++;
+          if (index >= currentManifest.chunks.length) return;
+          const chunk = currentManifest.chunks[index]!;
+          referenced.add(chunk.chunk_id);
+          checkedChunks++;
+          const stored = this.repository.chunkState(chunk.chunk_id, this.device.deviceId);
+          if (!stored || stored.state !== "present") continue;
+          if (!this.objectStore.chunkPresentSync(chunk.chunk_id)) {
+            issues.push({ severity: "error", kind: "missing_object", detail: "chunk is marked present but the object file is missing", fileId: version.file_id, versionId: version.version_id, chunkId: chunk.chunk_id });
+            continue;
           }
+          if (withMac) {
+            try {
+              const sealed = await this.objectStore.readSealed(stored.storage_object_id);
+              this.objectStore.verifyObject(stored.storage_object_id, chunk.chunk_id, sealed);
+            } catch (error) {
+              issues.push({ severity: "error", kind: "chunk_mac_failed", detail: error instanceof Error ? error.message : String(error), fileId: version.file_id, versionId: version.version_id, chunkId: chunk.chunk_id });
+              continue;
+            }
+          }
+          chunks[index] = chunk.chunk_id;
         }
-        return chunk.chunk_id;
-      }));
+      };
+      const concurrency = Math.min(8, currentManifest.chunks.length || 1);
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
       if (deep && chunks.every((c) => c !== null)) {
         const hasher = blake3.create({ dkLen: 32 });
         try {
@@ -1700,6 +1724,7 @@ export class Vault {
   }
 
   async gc(options: { graceMs?: number; dryRun?: boolean } = {}): Promise<{ removed: number; bytes: number; candidates: number }> {
+    this.assertUnlocked();
     const graceMs = options.graceMs ?? 24 * 60 * 60 * 1000;
     const dryRun = options.dryRun ?? true;
     const referenced = this.repository.referencedChunkIds();
@@ -1744,6 +1769,7 @@ export class Vault {
   }
 
   async cleanupTemp(): Promise<number> {
+    this.assertUnlocked();
     return this.objectStore.cleanupTemp();
   }
 
