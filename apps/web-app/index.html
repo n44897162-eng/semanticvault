@@ -48,7 +48,11 @@
       </div>
       <div class="row">
         <button id="unlock" class="primary" disabled>解锁并同步</button>
-        <label class="inline"><input type="checkbox" id="persist-key" /> 在本设备记住解锁（风险自负）</label>
+        <label class="inline"><input type="checkbox" id="persist-key" /> 在本设备记住解锁（高风险）</label>
+      </div>
+      <div class="security-warning" id="persist-warning" role="note">
+        <strong>安全提示：</strong>默认仅在当前标签页内存中保存主密钥与设备私钥，关闭或刷新页面后即清除。
+        勾选“在本设备记住解锁”会把 <code>MasterKey</code> 与设备私钥以明文 hex 写入本浏览器的 <code>localStorage</code>（同源 XSS 或共用设备者均可读取），仅建议在个人可信设备上启用；不需要时请点击“锁定并清除”销毁本地凭据。
       </div>
       <div class="notice" id="notice" hidden></div>
     </section>
@@ -60,7 +64,11 @@
           <input id="search" type="search" placeholder="搜索路径 / 标签 / 备注（全文索引在设备端）" />
           <button id="refresh">同步元数据</button>
           <button id="download-selected" disabled>下载选中</button>
+          <button id="lock" class="danger">锁定并清除</button>
         </div>
+      </div>
+      <div class="security-warning active" id="vault-persist-banner" role="alert" hidden>
+        <strong>高风险持久解锁已开启：</strong>主密钥与设备私钥当前保存在本浏览器的 <code>localStorage</code> 中。使用完毕或处于共享设备时，请点击“锁定并清除”立即擦除内存与本地凭据。
       </div>
       <div class="summary" id="summary"></div>
       <div class="grid two">
@@ -75,7 +83,7 @@
           <ul class="conflicts" id="conflict-list"></ul>
         </div>
       </div>
-      <p class="muted small">本页只读：不提供写入、改名或删除。内容缓存于 OPFS，且只缓存密文；密钥不出内存。</p>
+      <p class="muted small" id="vault-security-note">本页只读：不提供写入、改名或删除。内容缓存于 OPFS，且只缓存密文；默认密钥仅存于内存，点击“锁定并清除”可立即擦除内存与 localStorage 中的持久凭据。</p>
     </section>
   </main>
 

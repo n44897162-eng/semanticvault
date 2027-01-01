@@ -84,6 +84,53 @@ function statusLabels(entry: ProjectedEntry): string {
   return entry.hasConflict ? "冲突" : "仅元数据";
 }
 
+function clearPersistedUnlock(): void {
+  localStorage.removeItem("sv-persist");
+  localStorage.removeItem("sv-session");
+  const persist = $<HTMLInputElement>("persist-key");
+  persist.checked = false;
+  updatePersistWarningUi();
+}
+
+function updatePersistWarningUi(): void {
+  const persisted = localStorage.getItem("sv-persist") === "1" || $<HTMLInputElement>("persist-key").checked;
+  $("persist-warning").classList.toggle("active", persisted);
+  $("vault-persist-banner").hidden = !persisted;
+}
+
+function lockSession(): void {
+  if (session) {
+    session.masterKey.fill(0);
+    session.device.privateKey.fill(0);
+    for (const key of Object.values(session.keys)) key.fill(0);
+  }
+  clearPersistedUnlock();
+  session = null;
+  selected = null;
+  lastEntries = [];
+  textIndex.clear();
+  delete (window as unknown as { __svJoiner?: unknown }).__svJoiner;
+  $<HTMLTextAreaElement>("invite-input").value = "";
+  $<HTMLTextAreaElement>("request-output").value = "";
+  $<HTMLTextAreaElement>("grant-input").value = "";
+  $("code-display").textContent = "";
+  $<HTMLButtonElement>("unlock").disabled = true;
+  $<HTMLInputElement>("search").value = "";
+  $<HTMLUListElement>("file-list").replaceChildren();
+  $<HTMLUListElement>("conflict-list").replaceChildren();
+  $("conflict-count").textContent = "";
+  $("summary").textContent = "";
+  const detail = $("detail");
+  detail.textContent = "选择左侧文件查看版本、标签与缓存状态。";
+  detail.className = "detail muted";
+  $<HTMLButtonElement>("download-selected").disabled = true;
+  $("vault-card").hidden = true;
+  $("pairing-card").hidden = false;
+  setStatus("已锁定 · 已清除内存与本地解锁凭据");
+  notice("已锁定 Vault，并已清除内存密钥与 localStorage 中的持久解锁凭据。");
+  broadcast?.postMessage("locked");
+}
+
 async function restorePersisted(): Promise<void> {
   if (localStorage.getItem("sv-persist") !== "1") return;
   try {
@@ -109,7 +156,10 @@ async function restorePersisted(): Promise<void> {
 }
 
 function persistSession(): void {
-  if (!session || $<HTMLInputElement>("persist-key").checked !== true) return;
+  if (!session || $<HTMLInputElement>("persist-key").checked !== true) {
+    updatePersistWarningUi();
+    return;
+  }
   localStorage.setItem("sv-persist", "1");
   localStorage.setItem("sv-session", JSON.stringify({
     deviceId: session.device.deviceId,
@@ -121,6 +171,7 @@ function persistSession(): void {
     inviter: { device_id: session.inviter.device_id, public_key: session.inviter.public_key, name: session.inviter.name },
     cursor: session.cursor,
   }));
+  updatePersistWarningUi();
 }
 
 async function startSession(init: {
@@ -515,12 +566,14 @@ function wire(): void {
   })());
   $("search").addEventListener("input", () => render());
   $("download-selected").addEventListener("click", onDownload);
+  $("lock").addEventListener("click", () => lockSession());
   const persist = $<HTMLInputElement>("persist-key");
   persist.addEventListener("change", () => {
     if (persist.checked) {
       const confirmed = window.confirm("在本浏览器持久保存 Vault 主密钥与设备私钥：这会让任何能执行本页脚本的人读取你的数据。确认继续？");
       if (!confirmed) {
         persist.checked = false;
+        updatePersistWarningUi();
         return;
       }
       localStorage.setItem("sv-persist", "1");
@@ -528,8 +581,7 @@ function wire(): void {
       // reload (even offline) to reopen the vault.
       persistSession();
     } else {
-      localStorage.removeItem("sv-persist");
-      localStorage.removeItem("sv-session");
+      clearPersistedUnlock();
     }
   });
   if (!opfsAvailable()) {
@@ -544,6 +596,10 @@ function wire(): void {
     broadcast = new BroadcastChannel("semanticvault");
     broadcast.addEventListener("message", (event) => {
       if (event.data === "refreshed") setStatus("另一个标签页刚刚同步了元数据，可点击“同步元数据”刷新本页。");
+      else if (event.data === "locked") {
+        clearPersistedUnlock();
+        if (session) setStatus("另一个标签页已清除本地持久解锁凭据；如需退出本页请点击“锁定并清除”。");
+      }
     });
     window.addEventListener("beforeunload", () => broadcast?.close());
   }
@@ -559,6 +615,7 @@ function wire(): void {
       $<HTMLTextAreaElement>("grant-input").value = grantJson;
       await onUnlock();
     },
+    lock: (): void => lockSession(),
     refresh: async (): Promise<void> => {
       await pullOps();
       await refreshCacheState();
@@ -580,7 +637,8 @@ async function main(): Promise<void> {
   wire();
   await restorePersisted();
   if (localStorage.getItem("sv-persist") === "1") $<HTMLInputElement>("persist-key").checked = true;
-  setStatus("未配对 · 只读 Web 端");
+  updatePersistWarningUi();
+  if (!session) setStatus("未配对 · 只读 Web 端");
   void cacheSizeBytes;
 }
 void main();

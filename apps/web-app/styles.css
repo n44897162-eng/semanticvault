@@ -41,6 +41,8 @@ button {
   padding: 8px 13px; font: inherit; cursor: pointer;
 }
 button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); font-weight: 600; }
+button.danger { border-color: color-mix(in srgb, var(--error) 55%, var(--line)); color: var(--error); }
+button.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--error) 10%, var(--bg)); }
 button:disabled { opacity: 0.45; cursor: not-allowed; }
 .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
 .row.spread { justify-content: space-between; }
@@ -49,6 +51,18 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .code { font-family: ui-monospace, Menlo, monospace; font-size: 18px; letter-spacing: 4px; font-weight: 700; color: var(--accent); }
 .notice { margin-top: 12px; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); background: color-mix(in srgb, var(--warn) 12%, transparent); }
 .notice.error { border-color: var(--error); color: var(--error); }
+.security-warning {
+  margin-top: 10px; padding: 10px 12px; border-radius: 8px; font-size: 12.5px; line-height: 1.5;
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--line));
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+  color: var(--fg);
+}
+.security-warning strong { color: var(--warn); }
+.security-warning.active {
+  border-color: color-mix(in srgb, var(--error) 55%, var(--line));
+  background: color-mix(in srgb, var(--error) 10%, transparent);
+}
+.security-warning.active strong { color: var(--error); }
 .summary { display: flex; gap: 18px; flex-wrap: wrap; font-size: 13px; color: var(--muted); margin: 8px 0 4px; }
 .files, .conflicts { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; max-height: 460px; overflow: auto; }
 .files li, .conflicts li { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; cursor: pointer; display: flex; justify-content: space-between; gap: 10px; }

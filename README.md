@@ -144,7 +144,7 @@ semanticvault/
                      #   projection.ts：无 SQLite 的只读操作投影（Web 使用）
     sync-engine/     # 同步状态机、中继客户端、设备入网签名
     indexer/         # 有界文本提取（白名单）
-    vault-api/       # 对外稳定 API（Vault），以及 join/fsutil/mime
+    vault-api/       # 对外稳定 API（Vault），内部按职责拆分 types/directories/queries/conflicts/indexing/maintenance/devices/join/fsutil/mime
     testing/         # 故障注入点（默认完全惰性）
     protocol/        # 指向 packages/protocol 的本地再导出
   core-rust/         # Rust 协议 parity crate（canonical/crypto/chunker/manifest + vectors 测试）
@@ -157,18 +157,16 @@ semanticvault/
     web-app/         # 只读 Web：app.ts / opfs.ts / sw.js / index.html / styles.css
     vault-service/   # 本地 Vault RPC 服务（范围读/暂存写/提交，供虚拟盘使用）
     fuse-vfs/        # Rust FUSE 适配层（POSIX 虚拟盘参考实现）
-  dist/web/          # `npm run build:web` 产物（app.js 单文件 bundle + 静态壳）
+  dist/web/          # `npm run build:web` 本地生成物（.gitignore 忽略，不入库；app.js 单文件 bundle + 静态壳）
   tests/
     unit/            # 分块、对象、加密、路径/HLC/manifest、协议、Vault
     model-based/     # 3 设备随机离线/并发，对照独立参考模型
     security/        # 恶意中继、重放、配额
     interoperability/# 真实 HTTP 中继上的双设备端到端
     crash-consistency# kill -9 / ENOSPC 注入
-    proptest/ cross-platform/ performance/   # 目前为空目录
   docs/              # ADR、协议、安全、运维手册、已知限制
-  scripts/           # ci.sh、build-web.mjs、browser-e2e.mjs、bench.ts、gen-vectors.ts、sbom.mjs、crash-child.ts
+  scripts/           # ci.sh、build-web.mjs、build-fuse.sh、browser-e2e.mjs、bench.ts、gen-vectors.ts、sbom.mjs、crash-child.ts、fill-report.mjs
   fixtures/
-    corpora/         # 空目录（未附测试语料）
     reference-data/  # vectors-v1.json（冻结的跨实现测试向量）
   sbom.cdx.json      # CycloneDX 1.5 SBOM（生成物）
 ```
@@ -207,7 +205,7 @@ cd core-rust && PATH=$HOME/.cargo/bin:$PATH cargo test --locked
 - **无静默覆盖**：内容冲突保留双方版本；路径冲突显式记录并可自动收敛为确定性冲突名；删除与后续修改并发时保留内容并生成 `delete_modify` 冲突。
 - **中继可作恶**：重排/重放/篡改会被签名链、`prev` 哈希、payload 哈希、MAC 与 nonce 缓存发现；但中继**可以拒绝服务、隐藏操作、做流量分析**，这些是残余风险。
 - **撤销不是前向安全**：已拿到 Vault 密钥的设备即使被撤销，仍可能保留已下载的明文；撤销只阻止其新操作被中继接受。见 [docs/security/threat-model.md](docs/security/threat-model.md)。
-- **Web 端只读**：只在内存中持有 MasterKey 与设备私钥；勾选"在本设备记住解锁"会把 `masterKey`/`privateKey` 以 hex 写入 `localStorage`（同源 XSS 可读），这是**高风险选项**，默认关闭。OPFS 只存签名信封与密文对象，但中继不可达时刷新页面只能加载应用壳（信封缓存尚未在启动时重放）。
+- **Web 端只读**：只在内存中持有 MasterKey 与设备私钥；勾选"在本设备记住解锁"会把 `masterKey`/`privateKey` 以 hex 写入 `localStorage`（同源 XSS 可读），页面内有显式风险提示，默认关闭，点击"锁定并清除"可立即擦除内存密钥与 `localStorage` 持久凭据。OPFS 只存签名信封与密文对象，开启持久解锁后刷新页面可重放本地已缓存信封。
 
 **中继可见的元数据**（必须如实告知用户）：VaultId、DeviceId、设备显示名、公钥、操作条数与大小、时间戳、对象个数与字节数、访问频率/顺序、客户端 IP（HTTP 层）、配额与撤销状态。中继**看不到**文件路径、文件名、标签、备注、内容与内容类型。
 
@@ -244,17 +242,6 @@ cd core-rust && PATH=$HOME/.cargo/bin:$PATH cargo test --locked
 | [docs/REPORT.md](docs/REPORT.md) | 实施报告：交付概览、实际测试输出、实机记录、NOT_RUN 清单 |
 | [BUGLOG.md](BUGLOG.md) | 开发期已修复问题的症状/根因/回归 |
 | [docs/KNOWN-LIMITATIONS.md](docs/KNOWN-LIMITATIONS.md) | 诚实的能力边界与未实现项 |
-
-## 上传到 GitHub
-
-本仓库默认分支为 `main`，已包含 `.gitignore`、`LICENSE`、GitHub Actions 与 SBOM。直接推送即可：
-
-```bash
-git remote add origin git@github.com:<your-account>/semanticvault.git
-git push -u origin main
-```
-
-如果使用 GitHub 网页上传，请使用打包好的源码树（不含 `node_modules`、`dist`、`apps/fuse-vfs/target`），或直接推送本仓库的 git bundle。
 
 ## 开发、CI 与贡献
 
